@@ -1,0 +1,782 @@
+import {
+  ALL_FORMATS,
+  AudioBufferSource,
+  BlobSource,
+  BufferTarget,
+  CanvasSink,
+  CanvasSource,
+  Input,
+  Mp4OutputFormat,
+  Output,
+  Quality,
+  canEncodeAudio,
+  canEncodeVideo,
+} from 'mediabunny';
+import type { WrappedCanvas } from 'mediabunny';
+import { VideoProjectState, MediaTransitionType } from '../types';
+import {
+  ActiveMediaTransitionState,
+  ParticleEngine,
+  RenderMediaSource,
+  computePlaylistTimings,
+  getDimensionsForAspect,
+  renderCanvasFrame,
+} from './canvasRenderer';
+import { MEDIA_TRANSITIONS_LIST } from './mediaTransitions';
+import { prepareDualAudioTrack } from './audioMixer';
+import { getActiveExportConfig, getResolutionForQuality } from './exportSettings';
+import { DEMO_FRAME_VIDEO_URL, getAssetUrl } from './demoMedia';
+
+/**
+ * Frame-accurate MP4 export.
+ *
+ * Instead of recording the screen in real time, every output frame N is rendered for the exact time N / fps:
+ * the background video frame is decoded for that time, text and effects are drawn by the same renderer the
+ * players use, and the pre-mixed soundtrack is encoded alongside. Heavy effects therefore only make the export
+ * take longer; they never cause dropped or stuttering frames in the file.
+ */
+
+export interface OfflineExportOptions {
+  state: VideoProjectState;
+  /** Background element from the player. Videos are re-decoded frame by frame from state.bgMediaUrl. */
+  bgMediaElement: HTMLImageElement | HTMLVideoElement | null;
+  /** Length of the exported clip in seconds (one full player cycle). */
+  durationSec: number;
+  /** Text timeline length passed to the renderer, the same value the player uses (video length when synced). */
+  targetDuration?: number;
+  /** Visible canvas that shows a copy of the rendered frames while the export runs. */
+  previewCanvas?: HTMLCanvasElement | null;
+  /** Called with a 0..1 fraction, throttled. */
+  onProgress?: (progress: number) => void;
+  signal?: AbortSignal;
+}
+
+export interface OfflineExportResult {
+  blob: Blob;
+  fileExtension: 'mp4';
+  durationSec: number;
+  width: number;
+  height: number;
+  fps: number;
+  hasAudio: boolean;
+}
+
+/** Frames of a video, fetched for increasing timestamps that wrap around when the clip loops. */
+interface VideoFrameSource {
+  duration: number;
+  frameAt(time: number): Promise<RenderMediaSource | null>;
+  dispose(): void;
+}
+
+type PlaylistFile = NonNullable<VideoProjectState['bgMediaFiles']>[number];
+
+const PREPARE_SHARE = 0.05;
+const FINALIZE_SHARE = 0.03;
+const PROGRESS_INTERVAL_MS = 100;
+const PREVIEW_INTERVAL_MS = 120;
+const YIELD_INTERVAL_MS = 40;
+// AAC encoders built into browsers often stop at 192 kbps; higher settings fall back to the WASM encoder
+const NATIVE_AAC_SAFE_BITRATE = 192_000;
+
+let aacEncoderRegistered = false;
+
+export function isExportAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === 'AbortError';
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new DOMException('Export cancelled', 'AbortError');
+  }
+}
+
+/** Yields a macrotask so the page can repaint progress (MessageChannel is not throttled in background tabs). */
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => resolve();
+    channel.port2.postMessage(null);
+  });
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** True when this browser can encode the project's output resolution to H.264 with WebCodecs. */
+export async function canExportOffline(state: VideoProjectState): Promise<boolean> {
+  if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return false;
+  const config = getActiveExportConfig(state.exportQuality);
+  const { width, height } = getResolutionForQuality(state.aspectRatio, state.exportQuality);
+  try {
+    return await canEncodeVideo('avc', {
+      width,
+      height,
+      frameRate: config.fps,
+      quality: new Quality({ bitrate: config.bitrate }),
+    });
+  } catch {
+    return false;
+  }
+}
+
+async function openDecodedFrameSource(
+  blob: Blob,
+  coverWidth: number,
+  coverHeight: number
+): Promise<VideoFrameSource | null> {
+  const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
+  try {
+    const track = await input.getPrimaryVideoTrack();
+    if (!track || !(await track.canDecode())) {
+      input.dispose();
+      return null;
+    }
+    const firstTimestamp = await track.getFirstTimestamp();
+    const duration = (await track.computeDuration()) - firstTimestamp;
+    if (!(duration > 0)) {
+      input.dispose();
+      return null;
+    }
+
+    // Decode at the smallest size that still covers the output canvas
+    const scale = Math.min(1, Math.max(coverWidth / track.displayWidth, coverHeight / track.displayHeight));
+    const sink = new CanvasSink(track, {
+      width: Math.max(2, Math.round(track.displayWidth * scale)),
+      // We hold at most two canvases (current and upcoming), so a pool of three is never overwritten in use
+      poolSize: 3,
+    });
+
+    let frames: AsyncGenerator<WrappedCanvas, void, unknown> | null = null;
+    let current: WrappedCanvas | null = null;
+    let upcoming: WrappedCanvas | null = null;
+    let lastTimestamp = Infinity;
+
+    return {
+      duration,
+      async frameAt(time) {
+        const timestamp = firstTimestamp + (time % duration);
+        if (!frames || timestamp < lastTimestamp) {
+          // First frame, or the clip looped: decode again from its beginning
+          void frames?.return();
+          frames = sink.canvases(firstTimestamp);
+          current = null;
+          upcoming = null;
+        }
+        lastTimestamp = timestamp;
+
+        while (true) {
+          if (!upcoming) {
+            const next = await frames.next();
+            if (next.done) break;
+            upcoming = next.value as WrappedCanvas;
+          }
+          if (upcoming.timestamp > timestamp + 1e-6) break;
+          current = upcoming;
+          upcoming = null;
+        }
+        return current ? current.canvas : null;
+      },
+      dispose() {
+        void frames?.return();
+        input.dispose();
+      },
+    };
+  } catch (err) {
+    input.dispose();
+    throw err;
+  }
+}
+
+function seekVideo(video: HTMLVideoElement, time: number): Promise<void> {
+  if (Math.abs(video.currentTime - time) < 0.001 && video.readyState >= 2) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      video.removeEventListener('seeked', onSeeked);
+      resolve();
+    };
+    const onSeeked = () => {
+      // Wait for the seeked frame to be presented, but never stall if no frame callback arrives
+      setTimeout(finish, 150);
+      if ('requestVideoFrameCallback' in video) {
+        video.requestVideoFrameCallback(() => finish());
+      } else {
+        finish();
+      }
+    };
+    const timeout = setTimeout(finish, 3000);
+    video.addEventListener('seeked', onSeeked);
+    video.currentTime = time;
+  });
+}
+
+/** Fallback for files the WebCodecs decoder cannot read: seek a hidden <video> element to every frame. */
+async function openSeekingFrameSource(url: string): Promise<VideoFrameSource | null> {
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+  if (!url.startsWith('blob:') && !url.startsWith('data:')) {
+    video.crossOrigin = 'anonymous';
+  }
+  video.style.cssText =
+    'position:fixed;left:0;top:0;width:1px;height:1px;opacity:0.001;pointer-events:none;z-index:-1;';
+  document.body.appendChild(video);
+  video.src = url;
+
+  const dispose = () => {
+    video.removeAttribute('src');
+    video.load();
+    video.remove();
+  };
+
+  const loaded = await new Promise<boolean>((resolve) => {
+    const timeout = setTimeout(() => resolve(false), 15000);
+    video.addEventListener('loadeddata', () => { clearTimeout(timeout); resolve(true); }, { once: true });
+    video.addEventListener('error', () => { clearTimeout(timeout); resolve(false); }, { once: true });
+  });
+  const duration = video.duration;
+  if (!loaded || !Number.isFinite(duration) || duration <= 0) {
+    dispose();
+    return null;
+  }
+
+  return {
+    duration,
+    async frameAt(time) {
+      await seekVideo(video, time % duration);
+      return video;
+    },
+    dispose,
+  };
+}
+
+async function loadImage(url: string): Promise<HTMLImageElement> {
+  const img = new Image();
+  if (!url.startsWith('blob:') && !url.startsWith('data:')) {
+    img.crossOrigin = 'anonymous';
+  }
+  img.src = url;
+  await img.decode();
+  return img;
+}
+
+/**
+ * Background playlist: items play one after another and the whole list loops, with the same timings
+ * (computePlaylistTimings) the players use. Frame-accurate decoding preserves both clips during transitions.
+ */
+function openPlaylistFrameSource(
+  files: PlaylistFile[],
+  coverWidth: number,
+  coverHeight: number,
+  defaultMediaTransition?: MediaTransitionType
+) {
+  const { timings, totalDuration } = computePlaylistTimings(files);
+  const images = new Map<number, HTMLImageElement>();
+  const videoSources = new Map<number, VideoFrameSource>();
+
+  const getMediaFrame = async (index: number, localTime: number): Promise<RenderMediaSource | null> => {
+    const file = files[index];
+    if (!file) return null;
+
+    if (file.type === 'image') {
+      let image = images.get(index);
+      if (!image) {
+        image = await loadImage(file.url);
+        images.set(index, image);
+      }
+      return image;
+    }
+
+    let source = videoSources.get(index);
+    if (!source) {
+      const opened = await openVideoFrameSource(file.url, coverWidth, coverHeight);
+      if (!opened) {
+        throw new Error(`Playlist video ${index + 1} cannot be decoded for export.`);
+      }
+      source = opened;
+      videoSources.set(index, source);
+    }
+    const trimOffset = typeof (file as any)?.trimStart === 'number' ? (file as any).trimStart : 0;
+    const speedPercent = (file as any)?.speed ?? 0;
+    const speedRate = speedPercent >= 0 ? 1 + speedPercent / 100 : 1 / (1 + Math.abs(speedPercent) / 100);
+    const safeSpeedRate = Math.max(0.2, Math.min(4.0, speedRate));
+
+    const maxClipTime = typeof (file as any)?.trimEnd === 'number'
+      ? Math.min((file as any).trimEnd, Math.max(0, source.duration - 0.001))
+      : Math.max(0, source.duration - 0.001);
+    const clipTime = Math.min(trimOffset + localTime * safeSpeedRate, maxClipTime);
+    return await source.frameAt(clipTime);
+  };
+
+  return {
+    async frameAt(time: number): Promise<{
+      index?: number;
+      media: RenderMediaSource | null;
+      type: 'image' | 'video';
+      activeTransition?: ActiveMediaTransitionState | null;
+      zoom?: number;
+    }> {
+      const playlistTime = totalDuration > 0 ? time % totalDuration : 0;
+      const timing =
+        timings.find((t) => playlistTime >= t.startTime && playlistTime < t.endTime) || timings[timings.length - 1];
+      const localTime = timing ? Math.max(0, playlistTime - timing.startTime) : 0;
+
+      let activeTransition: ActiveMediaTransitionState | null = null;
+
+      if (files.length > 1) {
+        for (let i = 0; i < timings.length; i++) {
+          const t = timings[i];
+          const nextIdx = (i + 1) % timings.length;
+          const nextT = timings[nextIdx];
+          const transType = files[i]?.transition || defaultMediaTransition || 'none';
+          if (!transType || transType === 'none') continue;
+
+          const info = MEDIA_TRANSITIONS_LIST.find((m) => m.id === transType);
+          const nominalDur = info?.duration || 0.65;
+          const maxDur = Math.min(t.duration * 0.45, nextT.duration * 0.45, nominalDur);
+          const halfDur = maxDur / 2;
+
+          const boundary = t.endTime;
+          const start = boundary - halfDur;
+          const end = boundary + halfDur;
+
+          let isInWindow = false;
+          let p = 0;
+
+          if (i === timings.length - 1) {
+            if (playlistTime >= start && playlistTime <= totalDuration) {
+              isInWindow = true;
+              p = (playlistTime - start) / maxDur;
+            } else if (playlistTime >= 0 && playlistTime <= halfDur) {
+              isInWindow = true;
+              p = (playlistTime + (totalDuration - start)) / maxDur;
+            }
+          } else {
+            if (playlistTime >= start && playlistTime <= end) {
+              isInWindow = true;
+              p = (playlistTime - start) / maxDur;
+            }
+          }
+
+          if (isInWindow) {
+            const progress = Math.max(0, Math.min(1, p));
+            const localTimeA = Math.max(0, playlistTime - t.startTime);
+            const localTimeB = Math.max(
+              0,
+              playlistTime >= nextT.startTime
+                ? playlistTime - nextT.startTime
+                : playlistTime + totalDuration - nextT.startTime
+            );
+            const frameA = await getMediaFrame(i, localTimeA);
+            const frameB = await getMediaFrame(nextIdx, localTimeB);
+            if (frameA && frameB) {
+              activeTransition = {
+                type: transType,
+                progress,
+                mediaA: frameA as any,
+                mediaB: frameB as any,
+              };
+            }
+            break;
+          }
+        }
+      }
+
+      const primaryMedia = await getMediaFrame(timing.index, localTime);
+      const activeFile = files[timing.index];
+      const activeZoom = (activeFile as any)?.zoom ?? 0;
+      return {
+        index: timing.index,
+        media: primaryMedia,
+        type: timing.type,
+        activeTransition,
+        zoom: activeZoom,
+      };
+    },
+    async getMixFrames(time: number, activeIndex: number = 0, isSingleDynamic: boolean = false): Promise<(RenderMediaSource | null)[]> {
+      const result: (RenderMediaSource | null)[] = [];
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        if (!file) {
+          result.push(null);
+          continue;
+        }
+        const speedPercent = (file as any)?.speed ?? 0;
+        const speedRate = speedPercent >= 0 ? 1 + speedPercent / 100 : 1 / (1 + Math.abs(speedPercent) / 100);
+        const safeSpeedRate = Math.max(0.2, Math.min(4.0, speedRate));
+        const dur = (file as any)?.duration || 5;
+        let localTime = 0;
+        if (!isSingleDynamic || i === activeIndex) {
+          localTime = (time * safeSpeedRate) % (dur > 0 ? dur : 5);
+        }
+        try {
+          const frame = await getMediaFrame(i, localTime);
+          result.push(frame);
+        } catch {
+          result.push(null);
+        }
+      }
+      return result;
+    },
+    dispose() {
+      for (const source of videoSources.values()) {
+        try {
+          source.dispose();
+        } catch {}
+      }
+      videoSources.clear();
+      images.clear();
+    },
+  };
+}
+
+async function openVideoFrameSource(
+  url: string,
+  coverWidth: number,
+  coverHeight: number
+): Promise<VideoFrameSource | null> {
+  const resolvedUrl = getAssetUrl(url);
+  let blobUrl = resolvedUrl;
+  try {
+    const response = await fetch(resolvedUrl);
+    if (response.ok) {
+      const blob = await response.blob();
+      blobUrl = URL.createObjectURL(blob);
+      const decoded = await openDecodedFrameSource(blob, coverWidth, coverHeight);
+      if (decoded) {
+        const origDispose = decoded.dispose;
+        decoded.dispose = () => {
+          try { URL.revokeObjectURL(blobUrl); } catch {}
+          origDispose();
+        };
+        return decoded;
+      }
+    }
+  } catch (err) {
+    console.warn('[MP4 export] WebCodecs decoding unavailable, seeking the video element instead:', err);
+  }
+  const seekingSource = await openSeekingFrameSource(blobUrl !== resolvedUrl ? blobUrl : resolvedUrl);
+  if (seekingSource && blobUrl !== resolvedUrl) {
+    const origDispose = seekingSource.dispose;
+    seekingSource.dispose = () => {
+      try { URL.revokeObjectURL(blobUrl); } catch {}
+      origDispose();
+    };
+  }
+  return seekingSource;
+}
+
+async function waitForFonts(state: VideoProjectState): Promise<void> {
+  if (typeof document === 'undefined' || !document.fonts) return;
+  const families = new Set<string>([state.fontFamily]);
+  if (state.authorFontFamily) families.add(state.authorFontFamily);
+  if (state.timerModule?.enabled && state.timerModule.fontFamily) {
+    families.add(state.timerModule.fontFamily);
+  }
+  Object.values(state.segmentOverrides || {}).forEach((override) => {
+    if (override?.fontFamily) families.add(override.fontFamily);
+  });
+  const loads = [...families].flatMap((family) =>
+    ['400 64px', '700 64px', 'italic 700 64px'].map((spec) =>
+      document.fonts.load(`${spec} ${family}`).catch(() => [])
+    )
+  );
+  await Promise.race([Promise.all(loads), delay(4000)]);
+}
+
+function sliceAudioBuffer(buffer: AudioBuffer, startFrame: number, endFrame: number): AudioBuffer {
+  const slice = new AudioBuffer({
+    length: endFrame - startFrame,
+    numberOfChannels: buffer.numberOfChannels,
+    sampleRate: buffer.sampleRate,
+  });
+  for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+    slice.copyToChannel(buffer.getChannelData(channel).subarray(startFrame, endFrame), channel);
+  }
+  return slice;
+}
+
+/** Picks an AAC bitrate the browser can encode natively, or registers the WASM AAC encoder. */
+async function resolveAacBitrate(buffer: AudioBuffer, requestedBitrate: number): Promise<number> {
+  const probe = (bitrate: number) =>
+    canEncodeAudio('aac', {
+      numberOfChannels: buffer.numberOfChannels,
+      sampleRate: buffer.sampleRate,
+      quality: new Quality({ bitrate }),
+    }).catch(() => false);
+
+  if (await probe(requestedBitrate)) return requestedBitrate;
+  const safeBitrate = Math.min(requestedBitrate, NATIVE_AAC_SAFE_BITRATE);
+  if (safeBitrate !== requestedBitrate && (await probe(safeBitrate))) return safeBitrate;
+  if (!aacEncoderRegistered) {
+    // ~1 MB WASM encoder, loaded only for browsers without native AAC encoding
+    const { registerAacEncoder } = await import('@mediabunny/aac-encoder');
+    registerAacEncoder();
+    aacEncoderRegistered = true;
+  }
+  return requestedBitrate;
+}
+
+export async function exportVideoOffline({
+  state,
+  bgMediaElement,
+  durationSec,
+  targetDuration,
+  previewCanvas,
+  onProgress,
+  signal,
+}: OfflineExportOptions): Promise<OfflineExportResult> {
+  const config = getActiveExportConfig(state.exportQuality);
+  const fps = config.fps;
+  const native = getDimensionsForAspect(state.aspectRatio);
+  const target = getResolutionForQuality(state.aspectRatio, state.exportQuality);
+  const totalFrames = Math.max(1, Math.round(durationSec * fps));
+  const exportDuration = totalFrames / fps;
+
+  const playlistFiles = state.bgMediaFiles && state.bgMediaFiles.length > 0 ? state.bgMediaFiles : null;
+  const hasUserMediaType =
+    state.bgType === 'image' || state.bgType === 'video' || state.bgMediaType === 'image' || state.bgMediaType === 'video';
+  const rawVideoUrl =
+    !playlistFiles &&
+    (state.bgType === 'video' ||
+      state.bgMediaType === 'video' ||
+      (state.bgMediaUrl && state.bgType !== 'image') ||
+      bgMediaElement instanceof HTMLVideoElement)
+      ? state.bgMediaUrl || (bgMediaElement instanceof HTMLVideoElement ? bgMediaElement.currentSrc || bgMediaElement.src : null)
+      : null;
+  const userVideoUrl = rawVideoUrl ? getAssetUrl(rawVideoUrl) : null;
+  const userImage =
+    !playlistFiles && !userVideoUrl && (state.bgType === 'image' || bgMediaElement instanceof HTMLImageElement)
+      ? (bgMediaElement instanceof HTMLImageElement ? bgMediaElement : null)
+      : null;
+  const hasEmptyWindowFrame =
+    !playlistFiles && !userVideoUrl && !userImage && Boolean(state.bgFrameMode) && state.bgFrameMode !== 'full';
+
+  let lastProgressMs = 0;
+  const reportProgress = (value: number, force = false) => {
+    const now = performance.now();
+    if (!onProgress || (!force && now - lastProgressMs < PROGRESS_INTERVAL_MS)) return;
+    lastProgressMs = now;
+    onProgress(Math.max(0, Math.min(1, value)));
+  };
+
+  let backgroundFrames: VideoFrameSource | null = null;
+  let playlistFrames: ReturnType<typeof openPlaylistFrameSource> | null = null;
+  let demoFrames: VideoFrameSource | null = null;
+  let output: Output<Mp4OutputFormat, BufferTarget> | null = null;
+
+  try {
+    reportProgress(0, true);
+    await waitForFonts(state);
+    throwIfAborted(signal);
+
+    if (userVideoUrl) {
+      backgroundFrames = await openVideoFrameSource(userVideoUrl, native.width, native.height);
+      if (!backgroundFrames) {
+        throw new Error('Background video cannot be decoded for export.');
+      }
+    } else if (hasEmptyWindowFrame) {
+      demoFrames = await openVideoFrameSource(DEMO_FRAME_VIDEO_URL, native.width, native.height).catch(() => null);
+    }
+    throwIfAborted(signal);
+    reportProgress(PREPARE_SHARE * 0.4, true);
+
+    const effectiveVideoUrl =
+      userVideoUrl ||
+      (state.bgMediaUrl ? getAssetUrl(state.bgMediaUrl) : (hasEmptyWindowFrame ? DEMO_FRAME_VIDEO_URL : null));
+    const isBgVideo =
+      !playlistFiles &&
+      (Boolean(userVideoUrl) || state.bgType === 'video' || state.bgMediaType === 'video' || bgMediaElement instanceof HTMLVideoElement || hasEmptyWindowFrame) &&
+      Boolean(effectiveVideoUrl);
+    let soundtrack: AudioBuffer | null = null;
+    try {
+      soundtrack = await prepareDualAudioTrack(
+        state.audio,
+        effectiveVideoUrl,
+        isBgVideo,
+        exportDuration,
+        state.bgMediaFiles,
+        state.timerModule
+      );
+    } catch (err) {
+      console.warn('[MP4 export] Soundtrack could not be prepared, exporting without audio:', err);
+    }
+    throwIfAborted(signal);
+
+    // Opened after the soundtrack: decoding playlist audio fills in clip durations the timings depend on
+    if (playlistFiles) {
+      playlistFrames = openPlaylistFrameSource(
+        playlistFiles,
+        native.width,
+        native.height,
+        state.defaultMediaTransition
+      );
+    }
+    reportProgress(PREPARE_SHARE, true);
+
+    const renderCanvas = document.createElement('canvas');
+    renderCanvas.width = native.width;
+    renderCanvas.height = native.height;
+    const renderCtx = renderCanvas.getContext('2d');
+    if (!renderCtx) throw new Error('Canvas 2D context is unavailable.');
+
+    // The renderer lays out text for the 1080p canvas, so smaller qualities are downscaled from it
+    let encodeCanvas = renderCanvas;
+    let encodeCtx: CanvasRenderingContext2D | null = null;
+    if (target.width !== native.width || target.height !== native.height) {
+      encodeCanvas = document.createElement('canvas');
+      encodeCanvas.width = target.width;
+      encodeCanvas.height = target.height;
+      encodeCtx = encodeCanvas.getContext('2d', { alpha: false });
+      if (!encodeCtx) throw new Error('Canvas 2D context is unavailable.');
+      encodeCtx.imageSmoothingEnabled = true;
+      encodeCtx.imageSmoothingQuality = 'high';
+    }
+
+    output = new Output({
+      format: new Mp4OutputFormat({ fastStart: 'in-memory' }),
+      target: new BufferTarget(),
+    });
+    const videoSource = new CanvasSource(encodeCanvas, {
+      codec: 'avc',
+      quality: new Quality({ bitrate: config.bitrate }),
+      latencyMode: 'quality',
+    });
+    output.addVideoTrack(videoSource, { frameRate: fps });
+
+    let audioSource: AudioBufferSource | null = null;
+    if (soundtrack) {
+      const audioBitrate = await resolveAacBitrate(soundtrack, config.audioBitrate);
+      audioSource = new AudioBufferSource({ codec: 'aac', quality: new Quality({ bitrate: audioBitrate }) });
+      output.addAudioTrack(audioSource);
+    }
+
+    await output.start();
+
+    // Feed the soundtrack in one-second slices that stay just ahead of the video, so the muxer can interleave
+    const audioFrames = soundtrack ? Math.min(soundtrack.length, Math.round(exportDuration * soundtrack.sampleRate)) : 0;
+    let audioCursor = 0;
+    const pushAudioUntil = async (time: number) => {
+      if (!soundtrack || !audioSource) return;
+      const until = Math.min(audioFrames, Math.ceil(time * soundtrack.sampleRate));
+      while (audioCursor < until) {
+        const end = Math.min(until, audioCursor + soundtrack.sampleRate);
+        await audioSource.add(sliceAudioBuffer(soundtrack, audioCursor, end));
+        audioCursor = end;
+      }
+    };
+
+    // Effects are tuned for 60 steps per second, so a 30 fps export advances them twice per frame
+    const particles = new ParticleEngine();
+    particles.stepScale = Math.max(1, Math.round(60 / fps));
+
+    const previewCtx = previewCanvas?.getContext('2d') ?? null;
+    let lastPreviewMs = 0;
+    let lastYieldMs = performance.now();
+    const exportClockStartMs = Date.now();
+
+    for (let frame = 0; frame < totalFrames; frame++) {
+      throwIfAborted(signal);
+      const time = frame / fps;
+      await pushAudioUntil(time + 1);
+
+      let background: RenderMediaSource | null = backgroundFrames ? await backgroundFrames.frameAt(time) : userImage;
+      let renderState = state;
+      let activeTransition: ActiveMediaTransitionState | null = null;
+      const isMixActive = Boolean(state.bgMixMode && state.bgMixMode !== 'none');
+      let mixFrames: (RenderMediaSource | null)[] | undefined = undefined;
+
+      if (playlistFrames) {
+        const item = await playlistFrames.frameAt(time);
+        background = item.media;
+        activeTransition = item.activeTransition || null;
+        if (isMixActive) {
+          const isSingleDynamic = (state.bgMixSolitaireDynamics || 'single-dynamic') === 'single-dynamic' && (state.bgMixLayout || 'conveyor') === 'solitaire';
+          mixFrames = await playlistFrames.getMixFrames(time, item.index ?? 0, isSingleDynamic);
+        }
+        // Hand the renderer the decoded frame as plain media so it does not switch to its live playlist elements
+        renderState = {
+          ...state,
+          bgMediaFiles: isMixActive ? state.bgMediaFiles : undefined,
+          bgMediaType: item.type,
+          activeMediaZoom: item.zoom ?? 0,
+        };
+      }
+      const demoFrame = demoFrames ? await demoFrames.frameAt(time) : null;
+
+      renderCanvasFrame({
+        ctx: renderCtx,
+        state: renderState,
+        currentTime: time,
+        bgMediaElement: background,
+        activeTransition,
+        dimensions: native,
+        targetDuration,
+        particles,
+        demoFrameMedia: demoFrame,
+        mixMediaFrames: mixFrames,
+        showFrameControls: false,
+        isDraggingFrame: false,
+        isDraggingText: false,
+        // Never let the renderer start or unmute live media elements during an export
+        isPlaying: false,
+        muteAudio: true,
+        scope: 'export',
+        dateTimeEpochMs: exportClockStartMs + Math.round(time * 1000),
+      });
+      if (encodeCtx) {
+        encodeCtx.drawImage(renderCanvas, 0, 0, target.width, target.height);
+      }
+      await videoSource.add(time, 1 / fps);
+
+      const now = performance.now();
+      if (previewCtx && previewCanvas && now - lastPreviewMs > PREVIEW_INTERVAL_MS) {
+        lastPreviewMs = now;
+        previewCtx.drawImage(renderCanvas, 0, 0, previewCanvas.width, previewCanvas.height);
+      }
+      reportProgress(PREPARE_SHARE + (1 - PREPARE_SHARE - FINALIZE_SHARE) * ((frame + 1) / totalFrames));
+      if (now - lastYieldMs > YIELD_INTERVAL_MS) {
+        await yieldToEventLoop();
+        lastYieldMs = performance.now();
+      }
+    }
+
+    await pushAudioUntil(Infinity);
+    throwIfAborted(signal);
+    videoSource.close();
+    audioSource?.close();
+    await output.finalize();
+
+    const buffer = output.target.buffer;
+    if (!buffer || buffer.byteLength === 0) {
+      throw new Error('MP4 muxer produced an empty file.');
+    }
+    reportProgress(1, true);
+
+    return {
+      blob: new Blob([buffer], { type: 'video/mp4' }),
+      fileExtension: 'mp4',
+      durationSec: exportDuration,
+      width: target.width,
+      height: target.height,
+      fps,
+      hasAudio: Boolean(audioSource),
+    };
+  } catch (err) {
+    if (output && output.state !== 'finalized' && output.state !== 'canceled') {
+      await output.cancel().catch(() => {});
+    }
+    throw err;
+  } finally {
+    backgroundFrames?.dispose();
+    playlistFrames?.dispose();
+    demoFrames?.dispose();
+  }
+}

@@ -1,0 +1,146 @@
+export type ExportQualityLevel = 'eco' | 'standard' | 'ultra' | 'extreme';
+
+export interface ExportQualityConfig {
+  id: ExportQualityLevel;
+  label: string;
+  shortLabel: string;
+  bitrate: number;
+  fps: number;
+  audioBitrate: number;
+  resolutionScale: number;
+  description: string;
+  badge: string;
+  icon: string;
+  isDefault?: boolean;
+}
+
+export const EXPORT_QUALITY_CONFIGS: Record<ExportQualityLevel, ExportQualityConfig> = {
+  eco: {
+    id: 'eco',
+    label: 'Эконом',
+    shortLabel: '720p • 30fps',
+    badge: '720p',
+    icon: '⚡',
+    bitrate: 4_500_000,
+    fps: 30,
+    audioBitrate: 128_000,
+    resolutionScale: 0.666667, // 720p (720x1280 / 1280x720)
+    description: '720p HD • 4.5 Мбит/с • 30 FPS — легкий файл, быстрый экспорт для Telegram и мессенджеров.',
+  },
+  standard: {
+    id: 'standard',
+    label: 'Среднее',
+    shortLabel: '900p • 30fps',
+    badge: '900p',
+    icon: '🌟',
+    bitrate: 9_000_000,
+    fps: 30,
+    audioBitrate: 192_000,
+    resolutionScale: 0.833333, // 900p (900x1600 / 1600x900)
+    isDefault: true,
+    description: '900p HD+ • 9 Мбит/с • 30 FPS — средний размер, сбалансированное отличное качество.',
+  },
+  ultra: {
+    id: 'ultra',
+    label: 'Высокое',
+    shortLabel: '1080p • 60fps',
+    badge: '1080p HQ',
+    icon: '💎',
+    bitrate: 20_000_000,
+    fps: 60,
+    audioBitrate: 320_000,
+    resolutionScale: 1.0, // 1080p (1080x1920 / 1920x1080)
+    description: '1080p Full HD • 20 Мбит/с • 60 FPS — оригинальное разрешение, высокая четкость каждого пикселя.',
+  },
+  extreme: {
+    id: 'extreme',
+    label: 'Extreme',
+    shortLabel: '1080p • 36M',
+    badge: '36M',
+    icon: '🚀',
+    bitrate: 36_000_000,
+    fps: 60,
+    audioBitrate: 320_000,
+    resolutionScale: 1.0, // 36 Mbps peak bitrate
+    description: '1080p Extreme • 36 Мбит/с • 60 FPS — максимальный битрейт для наивысшей детализации динамических эффектов.',
+  },
+};
+
+export const EXPORT_QUALITY_LEVELS: ExportQualityLevel[] = ['eco', 'standard', 'ultra', 'extreme'];
+
+export function getExportQuality(stateQuality?: string): ExportQualityLevel {
+  if (stateQuality === 'eco' || stateQuality === 'economy') return 'eco';
+  if (stateQuality === 'standard') return 'standard';
+  if (stateQuality === 'ultra') return 'ultra';
+  if (stateQuality === 'extreme') return 'extreme';
+  try {
+    const saved = localStorage.getItem('ttmix_export_quality');
+    if (saved === 'eco' || saved === 'standard' || saved === 'ultra' || saved === 'extreme') {
+      return saved as ExportQualityLevel;
+    }
+  } catch {}
+  return 'standard'; // Default: Medium / Среднее (900p, 9 Mbps, 30 FPS)
+}
+
+export function setExportQuality(level: ExportQualityLevel): void {
+  try {
+    localStorage.setItem('ttmix_export_quality', level);
+  } catch {}
+}
+
+export function getActiveExportConfig(stateQuality?: string): ExportQualityConfig {
+  const quality = getExportQuality(stateQuality);
+  return EXPORT_QUALITY_CONFIGS[quality] || EXPORT_QUALITY_CONFIGS.standard;
+}
+
+/**
+ * Calculates physical output canvas dimensions strictly based on aspect ratio and export quality level:
+ * Low / Эконом: 1280x720 (16:9) / 720x1280 (9:16) / 720x720 (1:1)
+ * Medium / Среднее: 1600x900 (16:9) / 900x1600 (9:16) / 900x900 (1:1)
+ * High / Ultra / Extreme: 1920x1080 (16:9) / 1080x1920 (9:16) / 1080x1080 (1:1)
+ * Guaranteed even dimensions required by video encoders (H.264 / VP8 / VP9 / AV1).
+ */
+export function getResolutionForQuality(
+  aspectRatio: string = '9:16',
+  qualityLevel?: string
+): { width: number; height: number } {
+  const level = getExportQuality(qualityLevel);
+
+  if (aspectRatio === '16:9') {
+    switch (level) {
+      case 'eco':
+        return { width: 1280, height: 720 };
+      case 'standard':
+        return { width: 1600, height: 900 };
+      case 'ultra':
+      case 'extreme':
+      default:
+        return { width: 1920, height: 1080 };
+    }
+  }
+
+  if (aspectRatio === '1:1') {
+    switch (level) {
+      case 'eco':
+        return { width: 720, height: 720 };
+      case 'standard':
+        return { width: 900, height: 900 };
+      case 'ultra':
+      case 'extreme':
+      default:
+        return { width: 1080, height: 1080 };
+    }
+  }
+
+  // Default: 9:16 (vertical format for Reels, Shorts, TikTok)
+  switch (level) {
+    case 'eco':
+      return { width: 720, height: 1280 };
+    case 'standard':
+      return { width: 900, height: 1600 };
+    case 'ultra':
+    case 'extreme':
+    default:
+      return { width: 1080, height: 1920 };
+  }
+}

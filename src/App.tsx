@@ -33,6 +33,27 @@ import {
 import { PWAInstallButton, OfflineBanner } from './PWAInstallButton';
 import { VidVertLogo, VidVertIcon } from './components/VidVertLogo';
 import { patchWebmDuration } from './utils/fixWebmDuration';
+import {
+  DEFAULT_EXPORT_QUALITY,
+  EXPORT_QUALITY_CONFIGS,
+  EXPORT_QUALITY_LEVELS,
+  ExportQualityLevel,
+  TargetResolution,
+  getActiveExportConfig,
+  getResolutionForAspect,
+} from './utils/exportSettings';
+import { LiveMp4Session, createLiveMp4Session } from './utils/liveMp4Recorder';
+import { safeFixMp4 } from './utils/safeFixMp4';
+import {
+  DEFAULT_GLIDE_SPEED,
+  GLIDE_SPEED_PRESETS,
+  GlidePhysicsState,
+  MAX_GLIDE_ROLL_DEG,
+  clampNormalizedPos,
+  computeCropBounds,
+  computeRollSafetyScale,
+  stepClickToGlidePhysics,
+} from './utils/clickToGlide';
 
 export type Language = 'ru' | 'en' | 'es' | 'de' | 'fr' | 'zh' | 'ja';
 
@@ -502,11 +523,23 @@ export default function App() {
     } catch {}
   }, [wheelDirection]);
 
-  const [resolution, setResolution] = useState<'1080p' | '720p'>('1080p');
-  const [fps, setFps] = useState<number>(60);
-  const [videoBitrate, setVideoBitrate] = useState<number>(24_000_000);
+  const [resolution, setResolution] = useState<TargetResolution>(EXPORT_QUALITY_CONFIGS[DEFAULT_EXPORT_QUALITY].resolution);
+  const [exportQuality, setExportQuality] = useState<ExportQualityLevel>(DEFAULT_EXPORT_QUALITY);
+  const exportQualityRef = useRef<ExportQualityLevel>(DEFAULT_EXPORT_QUALITY);
+  const [fps, setFps] = useState<number>(EXPORT_QUALITY_CONFIGS[DEFAULT_EXPORT_QUALITY].fps);
+  const [videoBitrate, setVideoBitrate] = useState<number>(EXPORT_QUALITY_CONFIGS[DEFAULT_EXPORT_QUALITY].bitrate);
   const [showGuides, setShowGuides] = useState<boolean>(false);
   const [showSafeZone, setShowSafeZone] = useState<boolean>(false);
+  const [useBlurBackground, setUseBlurBackground] = useState<boolean>(true);
+  const useBlurBackgroundRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    exportQualityRef.current = exportQuality;
+  }, [exportQuality]);
+
+  useEffect(() => {
+    useBlurBackgroundRef.current = useBlurBackground;
+  }, [useBlurBackground]);
 
   // UI Panels Collapsible State for max mobile visibility
   const [showToolPanels, setShowToolPanels] = useState<boolean>(true);
@@ -515,6 +548,55 @@ export default function App() {
   const targetPosRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
   const currentPosRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
   const [uiTargetPos, setUiTargetPos] = useState<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
+
+  // Isolated Click-to-Glide Mode State & Physics Refs
+  const [isClickToGlide, setIsClickToGlide] = useState<boolean>(false);
+  const [glideSpeed, setGlideSpeed] = useState<number>(DEFAULT_GLIDE_SPEED);
+  const [isGlideRollEnabled, setIsGlideRollEnabled] = useState<boolean>(true);
+  const isClickToGlideRef = useRef<boolean>(false);
+  const glideSpeedRef = useRef<number>(DEFAULT_GLIDE_SPEED);
+  const isGlideRollEnabledRef = useRef<boolean>(true);
+  const cropAspectRef = useRef<'9:16' | '1:1' | '16:9'>(cropAspect);
+  const videoDimensionsRef = useRef<{ width: number; height: number }>(videoDimensions);
+  const isSourceImageRef = useRef<boolean>(isSourceImage);
+  const glidePhysicsRef = useRef<GlidePhysicsState>({
+    vx: 0,
+    vy: 0,
+    rollDeg: 0,
+    rollVel: 0,
+    lastTimestampMs: 0,
+  });
+  const glidePointerDownRef = useRef<{ x: number; y: number; isDragging: boolean } | null>(null);
+  const touchTapStartRef = useRef<{ x: number; y: number; moved: boolean; isMultiTouch: boolean } | null>(null);
+
+  useEffect(() => {
+    isClickToGlideRef.current = isClickToGlide;
+    glidePhysicsRef.current.lastTimestampMs = performance.now();
+    if (!isClickToGlide) {
+      glidePhysicsRef.current.vx = 0;
+      glidePhysicsRef.current.vy = 0;
+    }
+  }, [isClickToGlide]);
+
+  useEffect(() => {
+    glideSpeedRef.current = glideSpeed;
+  }, [glideSpeed]);
+
+  useEffect(() => {
+    isGlideRollEnabledRef.current = isGlideRollEnabled;
+  }, [isGlideRollEnabled]);
+
+  useEffect(() => {
+    cropAspectRef.current = cropAspect;
+  }, [cropAspect]);
+
+  useEffect(() => {
+    videoDimensionsRef.current = videoDimensions;
+  }, [videoDimensions]);
+
+  useEffect(() => {
+    isSourceImageRef.current = isSourceImage;
+  }, [isSourceImage]);
 
   // Touch & Pinch State
   const initialPinchDistRef = useRef<number | null>(null);
@@ -529,6 +611,12 @@ export default function App() {
   const [notification, setNotification] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const liveMp4SessionRef = useRef<LiveMp4Session | null>(null);
+  const isRecordingRef = useRef<boolean>(false);
+  const isRecordingPausedRef = useRef<boolean>(false);
+  const recordingMixGainRef = useRef<GainNode | null>(null);
+  const audioProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const silentGainRef = useRef<GainNode | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const recordingTimerRef = useRef<number | null>(null);
   const recordingStartTimeRef = useRef<number>(0);
@@ -561,28 +649,7 @@ export default function App() {
   const zoomHudTimerRef = useRef<number | null>(null);
 
   // Canvas dimensions based on target resolution and aspect ratio
-  const getCanvasDimensions = () => {
-    if (cropAspect === '9:16') {
-      return {
-        width: resolution === '1080p' ? 1080 : 720,
-        height: resolution === '1080p' ? 1920 : 1280,
-        aspectClass: 'aspect-[9/16]'
-      };
-    } else if (cropAspect === '1:1') {
-      return {
-        width: resolution === '1080p' ? 1080 : 720,
-        height: resolution === '1080p' ? 1080 : 720,
-        aspectClass: 'aspect-square'
-      };
-    } else {
-      // 16:9
-      return {
-        width: resolution === '1080p' ? 1920 : 1280,
-        height: resolution === '1080p' ? 1080 : 720,
-        aspectClass: 'aspect-video'
-      };
-    }
-  };
+  const getCanvasDimensions = () => getResolutionForAspect(cropAspect, resolution);
   const { width: canvasWidth, height: canvasHeight, aspectClass: canvasAspectClass } = getCanvasDimensions();
 
   // Show transient toast
@@ -767,6 +834,51 @@ export default function App() {
     }
   };
 
+  // Clamp normalized coordinates strictly to current crop frame boundaries
+  const getClampedGlidePos = (relX: number, relY: number) => {
+    const sw = isSourceImageRef.current
+      ? (imageRef.current?.naturalWidth || videoDimensionsRef.current.width || 1920)
+      : (videoRef.current && videoRef.current.videoWidth > 0
+          ? videoRef.current.videoWidth
+          : videoDimensionsRef.current.width || 1920);
+    const sh = isSourceImageRef.current
+      ? (imageRef.current?.naturalHeight || videoDimensionsRef.current.height || 1080)
+      : (videoRef.current && videoRef.current.videoHeight > 0
+          ? videoRef.current.videoHeight
+          : videoDimensionsRef.current.height || 1080);
+    const bounds = computeCropBounds(sw, sh, cropAspectRef.current, currentZoomRef.current);
+    return clampNormalizedPos(relX, relY, bounds);
+  };
+
+  // Click-to-Glide pointer handlers on 16:9 Source area (no-op when Click-to-Glide is OFF)
+  const handleSourcePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isClickToGlideRef.current || e.pointerType === 'touch' || e.button !== 0 || !videoSrc) return;
+    if ((e.target as HTMLElement)?.closest('button, label, input')) return;
+    glidePointerDownRef.current = { x: e.clientX, y: e.clientY, isDragging: false };
+  };
+
+  const handleSourcePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isClickToGlideRef.current || e.pointerType === 'touch') {
+      glidePointerDownRef.current = null;
+      return;
+    }
+    const down = glidePointerDownRef.current;
+    glidePointerDownRef.current = null;
+    if (!down || down.isDragging || !videoSrc) return;
+
+    const targetRect = e.currentTarget.getBoundingClientRect();
+    if (targetRect.width <= 0 || targetRect.height <= 0) return;
+    const relX = (e.clientX - targetRect.left) / targetRect.width;
+    const relY = (e.clientY - targetRect.top) / targetRect.height;
+    const clamped = getClampedGlidePos(relX, relY);
+    targetPosRef.current = clamped;
+    setUiTargetPos(clamped);
+  };
+
+  const handleSourcePointerCancel = () => {
+    glidePointerDownRef.current = null;
+  };
+
   // Update position on pointer move
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>, source: 'source' | 'canvas') => {
     if (!isTrackingActive) return;
@@ -777,13 +889,27 @@ export default function App() {
     const relY = Math.max(0, Math.min(1, (e.clientY - targetRect.top) / targetRect.height));
 
     if (source === 'source') {
+      if (isClickToGlideRef.current) {
+        const down = glidePointerDownRef.current;
+        if (!down) return; // Ignore hover when Click-to-Glide is active
+        if (!down.isDragging && Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 6) {
+          down.isDragging = true;
+        }
+        if (down.isDragging) {
+          const clamped = getClampedGlidePos(relX, relY);
+          targetPosRef.current = clamped;
+          setUiTargetPos(clamped);
+        }
+        return;
+      }
       targetPosRef.current = { x: relX, y: relY };
       setUiTargetPos({ x: relX, y: relY });
     } else {
       const newX = Math.max(0, Math.min(1, currentPosRef.current.x + (relX - 0.5) * 0.15));
       const newY = Math.max(0, Math.min(1, currentPosRef.current.y + (relY - 0.5) * 0.15));
-      targetPosRef.current = { x: newX, y: newY };
-      setUiTargetPos({ x: newX, y: newY });
+      const nextPos = isClickToGlideRef.current ? getClampedGlidePos(newX, newY) : { x: newX, y: newY };
+      targetPosRef.current = nextPos;
+      setUiTargetPos(nextPos);
     }
   };
 
@@ -851,7 +977,7 @@ export default function App() {
 
   // Helper to change zoom smoothly or immediately
   const handleZoomChange = (newZoom: number, snap = false) => {
-    const clamped = Math.max(0.8, Math.min(3.0, newZoom));
+    const clamped = Math.max(0.5, Math.min(3.0, newZoom));
     targetZoomRef.current = clamped;
     if (snap) {
       currentZoomRef.current = clamped;
@@ -871,7 +997,7 @@ export default function App() {
       const momentumStep = Math.min(0.25, Math.max(0.08, rawDelta * 0.0013));
       const step = isZoomIn ? momentumStep : -momentumStep;
 
-      const nextTarget = Math.max(0.8, Math.min(3.0, Number((targetZoomRef.current + step).toFixed(3))));
+      const nextTarget = Math.max(0.5, Math.min(3.0, Number((targetZoomRef.current + step).toFixed(3))));
       targetZoomRef.current = nextTarget;
       setZoomHudVisible(true);
       if (zoomHudTimerRef.current) clearTimeout(zoomHudTimerRef.current);
@@ -901,13 +1027,21 @@ export default function App() {
     };
   }, []);
 
-  // Mobile Touch Gestures - Relative delta dragging without center snapping
+  // Mobile Touch Gestures - Relative delta dragging without center snapping + optional tap-to-glide
   const handleTouchStart = (e: React.TouchEvent) => {
     if (e.touches.length === 1 && isTrackingActive) {
       const touch = e.touches[0];
       lastTouchPosRef.current = { x: touch.clientX, y: touch.clientY };
+      if (isClickToGlideRef.current && videoSrc && !(e.target as HTMLElement)?.closest('button, label, input')) {
+        touchTapStartRef.current = { x: touch.clientX, y: touch.clientY, moved: false, isMultiTouch: false };
+      } else {
+        touchTapStartRef.current = null;
+      }
     } else if (e.touches.length === 2) {
       lastTouchPosRef.current = null;
+      if (touchTapStartRef.current) {
+        touchTapStartRef.current.isMultiTouch = true;
+      }
       const touch1 = e.touches[0];
       const touch2 = e.touches[1];
       const dist = Math.hypot(touch1.clientX - touch2.clientX, touch1.clientY - touch2.clientY);
@@ -926,7 +1060,7 @@ export default function App() {
       const currentDist = Math.hypot(touch1.clientX - touch2.clientX, touch1.clientY - touch2.clientY);
       if (currentDist > 0) {
         const scaleFactor = initialPinchDistRef.current / currentDist;
-        const newZoom = Math.max(0.8, Math.min(3.0, Number((initialZoomRef.current * scaleFactor).toFixed(2))));
+        const newZoom = Math.max(0.5, Math.min(3.0, Number((initialZoomRef.current * scaleFactor).toFixed(2))));
         handleZoomChange(newZoom, true);
       }
       return;
@@ -936,14 +1070,22 @@ export default function App() {
       const target = sourceContainerRef.current || (e.currentTarget as HTMLElement);
       const rect = target.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
+        if (isClickToGlideRef.current && touchTapStartRef.current && !touchTapStartRef.current.moved) {
+          const moveDist = Math.hypot(touch.clientX - touchTapStartRef.current.x, touch.clientY - touchTapStartRef.current.y);
+          if (moveDist <= 8) {
+            return;
+          }
+          touchTapStartRef.current.moved = true;
+        }
         if (lastTouchPosRef.current) {
           const dx = (touch.clientX - lastTouchPosRef.current.x) / rect.width;
           const dy = (touch.clientY - lastTouchPosRef.current.y) / rect.height;
-          const newX = Math.max(0, Math.min(1, targetPosRef.current.x + dx));
-          const newY = Math.max(0, Math.min(1, targetPosRef.current.y + dy));
+          const rawX = Math.max(0, Math.min(1, targetPosRef.current.x + dx));
+          const rawY = Math.max(0, Math.min(1, targetPosRef.current.y + dy));
+          const nextPos = isClickToGlideRef.current ? getClampedGlidePos(rawX, rawY) : { x: rawX, y: rawY };
 
-          targetPosRef.current = { x: newX, y: newY };
-          setUiTargetPos({ x: newX, y: newY });
+          targetPosRef.current = nextPos;
+          setUiTargetPos(nextPos);
         }
         lastTouchPosRef.current = { x: touch.clientX, y: touch.clientY };
       }
@@ -956,6 +1098,27 @@ export default function App() {
     }
     if (e.touches.length === 0) {
       lastTouchPosRef.current = null;
+      const tap = touchTapStartRef.current;
+      touchTapStartRef.current = null;
+      if (
+        isClickToGlideRef.current &&
+        tap &&
+        !tap.moved &&
+        !tap.isMultiTouch &&
+        videoSrc &&
+        e.changedTouches.length > 0
+      ) {
+        const touch = e.changedTouches[0];
+        const target = sourceContainerRef.current || (e.currentTarget as HTMLElement);
+        const rect = target.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const relX = (touch.clientX - rect.left) / rect.width;
+          const relY = (touch.clientY - rect.top) / rect.height;
+          const clamped = getClampedGlidePos(relX, relY);
+          targetPosRef.current = clamped;
+          setUiTargetPos(clamped);
+        }
+      }
     }
   };
 
@@ -970,12 +1133,6 @@ export default function App() {
 
     const render = () => {
       if (!isRunning) return;
-
-      const video = videoRef.current;
-
-      // Smooth LERP tracking calculation on EVERY frame
-      currentPosRef.current.x += (targetPosRef.current.x - currentPosRef.current.x) * lerpFactor;
-      currentPosRef.current.y += (targetPosRef.current.y - currentPosRef.current.y) * lerpFactor;
 
       const zoomDelta = targetZoomRef.current - currentZoomRef.current;
       if (Math.abs(zoomDelta) > 0.0001) {
@@ -997,37 +1154,52 @@ export default function App() {
         ? (imageRef.current?.naturalHeight || videoDimensions.height || 1080)
         : ((videoRef.current && videoRef.current.videoHeight > 0) ? videoRef.current.videoHeight : (videoDimensions.height || 1080));
 
-      const baseCropHeight = sh / activeZoom;
-      let baseCropWidth = (baseCropHeight * 9) / 16;
-      if (cropAspect === '1:1') {
-        baseCropWidth = baseCropHeight;
-      } else if (cropAspect === '16:9') {
-        baseCropWidth = (baseCropHeight * 16) / 9;
+      const bounds = computeCropBounds(sw, sh, cropAspect, activeZoom);
+      const cropW = bounds.cropW;
+      const cropH = bounds.cropH;
+
+      let dx = 0;
+      let dy = 0;
+      let dw = canvas.width;
+      let dh = canvas.height;
+      if (activeZoom < 1.0) {
+        dw = canvas.width * activeZoom;
+        dh = canvas.height * activeZoom;
+        dx = (canvas.width - dw) / 2;
+        dy = (canvas.height - dh) / 2;
       }
 
-      let cropW = baseCropWidth;
-      let cropH = baseCropHeight;
+      let activeRollDeg = 0;
+      if (isClickToGlideRef.current) {
+        const clampedTarget = clampNormalizedPos(targetPosRef.current.x, targetPosRef.current.y, bounds);
+        targetPosRef.current = clampedTarget;
+        const stepped = stepClickToGlidePhysics({
+          currentPos: currentPosRef.current,
+          targetPos: clampedTarget,
+          physics: glidePhysicsRef.current,
+          bounds,
+          speed: glideSpeedRef.current,
+          rollEnabled: isGlideRollEnabledRef.current,
+          nowMs: performance.now(),
+        });
+        currentPosRef.current.x = stepped.x;
+        currentPosRef.current.y = stepped.y;
+        activeRollDeg = stepped.rollDeg;
+      } else {
+        // Smooth LERP tracking calculation on EVERY frame
+        currentPosRef.current.x += (targetPosRef.current.x - currentPosRef.current.x) * lerpFactor;
+        currentPosRef.current.y += (targetPosRef.current.y - currentPosRef.current.y) * lerpFactor;
+        if (Math.abs(glidePhysicsRef.current.rollDeg) > 0.01) {
+          glidePhysicsRef.current.rollDeg *= 0.8;
+          activeRollDeg = glidePhysicsRef.current.rollDeg;
+        } else {
+          glidePhysicsRef.current.rollDeg = 0;
+          glidePhysicsRef.current.rollVel = 0;
+        }
+      }
 
-      if (cropW > sw) {
-        cropW = sw;
-        if (cropAspect === '9:16') {
-          cropH = (cropW * 16) / 9;
-        } else if (cropAspect === '1:1') {
-          cropH = cropW;
-        } else if (cropAspect === '16:9') {
-          cropH = (cropW * 9) / 16;
-        }
-      }
-      if (cropH > sh) {
-        cropH = sh;
-        if (cropAspect === '9:16') {
-          cropW = (cropH * 9) / 16;
-        } else if (cropAspect === '1:1') {
-          cropW = cropH;
-        } else if (cropAspect === '16:9') {
-          cropW = (cropH * 16) / 9;
-        }
-      }
+      const rollRad = (activeRollDeg * Math.PI) / 180;
+      const rollScale = Math.abs(rollRad) > 1e-5 ? computeRollSafetyScale(dw, dh, rollRad) : 1.0;
 
       const centerX = currentPosRef.current.x * sw;
       const centerY = currentPosRef.current.y * sh;
@@ -1036,15 +1208,22 @@ export default function App() {
 
       // Always update viewfinder box DOM in sync with requestAnimationFrame!
       if (viewfinderBoxRef.current) {
-        const leftPercent = (sx / sw) * 100;
-        const topPercent = (sy / sh) * 100;
-        const widthPercent = (cropW / sw) * 100;
-        const heightPercent = (cropH / sh) * 100;
+        const visCropW = cropW / rollScale;
+        const visCropH = cropH / rollScale;
+        const visSx = Math.max(0, Math.min(sw - visCropW, centerX - visCropW / 2));
+        const visSy = Math.max(0, Math.min(sh - visCropH, centerY - visCropH / 2));
+
+        const leftPercent = (visSx / sw) * 100;
+        const topPercent = (visSy / sh) * 100;
+        const widthPercent = (visCropW / sw) * 100;
+        const heightPercent = (visCropH / sh) * 100;
 
         viewfinderBoxRef.current.style.left = `${leftPercent}%`;
         viewfinderBoxRef.current.style.top = `${topPercent}%`;
         viewfinderBoxRef.current.style.width = `${widthPercent}%`;
         viewfinderBoxRef.current.style.height = `${heightPercent}%`;
+        viewfinderBoxRef.current.style.transform =
+          Math.abs(activeRollDeg) > 0.01 ? `rotate(${activeRollDeg.toFixed(3)}deg)` : '';
       }
 
       // Draw media frame to canvas
@@ -1052,7 +1231,61 @@ export default function App() {
         try {
           ctx.imageSmoothingEnabled = true;
           ctx.imageSmoothingQuality = 'high';
-          ctx.drawImage(mediaEl, sx, sy, cropW, cropH, 0, 0, canvas.width, canvas.height);
+
+          if (activeZoom < 1.0) {
+            // Draw background first
+            if (useBlurBackgroundRef.current) {
+              ctx.save();
+              ctx.filter = 'blur(15px) brightness(0.5)';
+              // Draw full video stretched to fit the canvas as blurred background
+              ctx.drawImage(mediaEl, 0, 0, sw, sh, -30, -30, canvas.width + 60, canvas.height + 60);
+              ctx.restore();
+            } else {
+              ctx.fillStyle = '#000000';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+            }
+            // Draw centered foreground video (with optional corner-safe Roll)
+            if (Math.abs(rollRad) > 1e-5) {
+              ctx.save();
+              ctx.beginPath();
+              ctx.rect(dx, dy, dw, dh);
+              ctx.clip();
+              ctx.translate(dx + dw / 2, dy + dh / 2);
+              ctx.rotate(-rollRad);
+              ctx.drawImage(
+                mediaEl,
+                sx,
+                sy,
+                cropW,
+                cropH,
+                (-dw * rollScale) / 2,
+                (-dh * rollScale) / 2,
+                dw * rollScale,
+                dh * rollScale
+              );
+              ctx.restore();
+            } else {
+              ctx.drawImage(mediaEl, sx, sy, cropW, cropH, dx, dy, dw, dh);
+            }
+          } else if (Math.abs(rollRad) > 1e-5) {
+            ctx.save();
+            ctx.translate(canvas.width / 2, canvas.height / 2);
+            ctx.rotate(-rollRad);
+            ctx.drawImage(
+              mediaEl,
+              sx,
+              sy,
+              cropW,
+              cropH,
+              (-canvas.width * rollScale) / 2,
+              (-canvas.height * rollScale) / 2,
+              canvas.width * rollScale,
+              canvas.height * rollScale
+            );
+            ctx.restore();
+          } else {
+            ctx.drawImage(mediaEl, sx, sy, cropW, cropH, 0, 0, canvas.width, canvas.height);
+          }
         } catch {
           // Keep loop alive if transient frame decode glitch
         }
@@ -1063,6 +1296,14 @@ export default function App() {
         ctx.font = '22px sans-serif';
         ctx.textAlign = 'center';
         ctx.fillText('Перетащите видео или фото (16:9)', canvas.width / 2, canvas.height / 2);
+      }
+
+      // Feed WebCodecs live MP4 recorder when active & unpaused
+      if (isRecordingRef.current && !isRecordingPausedRef.current && liveMp4SessionRef.current) {
+        const activeElapsedMs =
+          totalRecordedMsRef.current +
+          (lastResumeTimeRef.current > 0 ? Math.max(0, performance.now() - lastResumeTimeRef.current) : 0);
+        liveMp4SessionRef.current.pushVideoFrame(canvas, activeElapsedMs);
       }
 
       const now = performance.now();
@@ -1086,7 +1327,39 @@ export default function App() {
     };
   }, [lerpFactor, resolution, videoDimensions, isSourceImage, cropAspect]);
 
-  // Start MediaRecorder with combined Canvas Stream + Video Audio
+  const cleanupLiveAudioCapture = () => {
+    if (audioSourceNodeRef.current && recordingMixGainRef.current) {
+      try {
+        audioSourceNodeRef.current.disconnect(recordingMixGainRef.current);
+      } catch {}
+    }
+    if (micSourceNodeRef.current && recordingMixGainRef.current) {
+      try {
+        micSourceNodeRef.current.disconnect(recordingMixGainRef.current);
+      } catch {}
+    }
+    if (audioProcessorRef.current) {
+      try {
+        audioProcessorRef.current.onaudioprocess = null;
+        audioProcessorRef.current.disconnect();
+      } catch {}
+      audioProcessorRef.current = null;
+    }
+    if (recordingMixGainRef.current) {
+      try {
+        recordingMixGainRef.current.disconnect();
+      } catch {}
+      recordingMixGainRef.current = null;
+    }
+    if (silentGainRef.current) {
+      try {
+        silentGainRef.current.disconnect();
+      } catch {}
+      silentGainRef.current = null;
+    }
+  };
+
+  // Start Recording (prefers lightweight 100% offline WebCodecs H.264 + AAC MP4, falls back cleanly to MediaRecorder)
   const startRecording = async () => {
     if (!canvasRef.current || (!videoRef.current && !isSourceImage)) {
       setErrorMessage('Канвас или медиафайл не инициализированы');
@@ -1094,6 +1367,10 @@ export default function App() {
     }
 
     try {
+      if (!isSourceImage && videoRef.current && !audioSourceNodeRef.current) {
+        setupAudioGraph(videoRef.current);
+      }
+
       // Get microphone stream if voiceover is enabled
       if (isMicEnabled) {
         try {
@@ -1101,7 +1378,7 @@ export default function App() {
           micStreamRef.current = micStream;
 
           if (!audioContextRef.current) {
-            const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+            const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
             audioContextRef.current = new AudioCtx();
           }
           const ctx = audioContextRef.current;
@@ -1126,6 +1403,88 @@ export default function App() {
         await audioContextRef.current.resume();
       }
 
+      const activeQualityConfig = getActiveExportConfig(exportQualityRef.current);
+      const targetVideoBitrate = videoBitrate || activeQualityConfig.bitrate;
+      const targetAudioBitrate = activeQualityConfig.audioBitrate;
+      const needAudio = (!isSourceImage || isMicEnabled) && Boolean(audioContextRef.current);
+      const sampleRate = audioContextRef.current?.sampleRate || 48000;
+
+      // Try WebCodecs H.264 + AAC direct live MP4 muxer first
+      const liveSession = await createLiveMp4Session({
+        width: canvasRef.current.width,
+        height: canvasRef.current.height,
+        fps,
+        videoBitrate: targetVideoBitrate,
+        audioBitrate: targetAudioBitrate,
+        includeAudio: needAudio,
+        sampleRate,
+        numberOfChannels: 2,
+      });
+
+      if (liveSession) {
+        if (needAudio && audioContextRef.current) {
+          const ctx = audioContextRef.current;
+          const mixGain = ctx.createGain();
+          const processor = ctx.createScriptProcessor(1024, 2, 2);
+          const silentGain = ctx.createGain();
+          silentGain.gain.value = 0;
+
+          if (!isSourceImage && audioSourceNodeRef.current) {
+            audioSourceNodeRef.current.connect(mixGain);
+          }
+          if (isMicEnabled && micSourceNodeRef.current) {
+            micSourceNodeRef.current.connect(mixGain);
+          }
+
+          mixGain.connect(processor);
+          processor.connect(silentGain);
+          silentGain.connect(ctx.destination);
+
+          processor.onaudioprocess = (event: AudioProcessingEvent) => {
+            if (!isRecordingRef.current || isRecordingPausedRef.current || !liveMp4SessionRef.current) {
+              return;
+            }
+            const input = event.inputBuffer;
+            const ch0 = new Float32Array(input.getChannelData(0));
+            const ch1 = input.numberOfChannels > 1 ? new Float32Array(input.getChannelData(1)) : null;
+            liveMp4SessionRef.current.pushAudioSamples(ch0, ch1);
+          };
+
+          recordingMixGainRef.current = mixGain;
+          audioProcessorRef.current = processor;
+          silentGainRef.current = silentGain;
+        }
+
+        liveMp4SessionRef.current = liveSession;
+        recordingStartTimeRef.current = performance.now();
+        totalRecordedMsRef.current = 0;
+        lastResumeTimeRef.current = performance.now();
+        isRecordingRef.current = true;
+        isRecordingPausedRef.current = false;
+
+        // Ensure frame 0 keyframe is queued immediately
+        liveSession.pushVideoFrame(canvasRef.current, 0);
+
+        setIsRecording(true);
+        setIsRecordingPaused(false);
+        setRecordingTime(0);
+
+        if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
+        recordingTimerRef.current = window.setInterval(() => {
+          setRecordingTime((t) => t + 1);
+        }, 1000);
+
+        if (!isSourceImage && videoRef.current && videoRef.current.paused) {
+          videoRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
+        } else if (isSourceImage) {
+          setIsPlaying(true);
+        }
+
+        showToast(`Запись MP4 (${activeQualityConfig.label}) начата!`);
+        return;
+      }
+
+      // Fallback to native MediaRecorder if browser lacks WebCodecs H.264/AAC
       const canvasStream = canvasRef.current.captureStream(fps);
       const audioTracks: MediaStreamTrack[] = [];
 
@@ -1156,12 +1515,12 @@ export default function App() {
       const combinedStream = new MediaStream(combinedTracks);
 
       const mimeTypes = [
-        'video/webm;codecs=vp9,opus',
-        'video/webm;codecs=vp8,opus',
-        'video/webm',
         'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
         'video/mp4;codecs=avc1',
-        'video/mp4'
+        'video/mp4',
+        'video/webm;codecs=vp9,opus',
+        'video/webm;codecs=vp8,opus',
+        'video/webm'
       ];
       let selectedMimeType = '';
       for (const mime of mimeTypes) {
@@ -1172,14 +1531,14 @@ export default function App() {
       }
 
       if (!selectedMimeType) {
-        setErrorMessage('Браузер не поддерживает запись MediaRecorder');
+        setErrorMessage('Браузер не поддерживает запись видео');
         return;
       }
 
       const options: MediaRecorderOptions = {
         mimeType: selectedMimeType,
-        videoBitsPerSecond: videoBitrate,
-        audioBitsPerSecond: 320_000
+        videoBitsPerSecond: targetVideoBitrate,
+        audioBitsPerSecond: targetAudioBitrate
       };
 
       const recorder = new MediaRecorder(combinedStream, options);
@@ -1200,13 +1559,19 @@ export default function App() {
           computedDurationMs += Math.max(0, performance.now() - lastResumeTimeRef.current);
         }
         const durationMs = Math.max(1000, Math.round(computedDurationMs));
+        const durationSec = durationMs / 1000;
 
-        // Inject EBML duration metadata so mobile gallery and players display total time and allow seeking!
         if (extension === 'webm') {
           try {
             finalBlob = await patchWebmDuration(finalBlob, durationMs);
           } catch (patchErr) {
             console.warn('Could not patch WebM duration:', patchErr);
+          }
+        } else if (extension === 'mp4') {
+          try {
+            finalBlob = await safeFixMp4(finalBlob, durationSec);
+          } catch (patchErr) {
+            console.warn('Could not patch MP4 duration:', patchErr);
           }
         }
 
@@ -1235,6 +1600,8 @@ export default function App() {
       recordingStartTimeRef.current = performance.now();
       totalRecordedMsRef.current = 0;
       lastResumeTimeRef.current = performance.now();
+      isRecordingRef.current = true;
+      isRecordingPausedRef.current = false;
 
       setIsRecording(true);
       setIsRecordingPaused(false);
@@ -1251,7 +1618,7 @@ export default function App() {
         setIsPlaying(true);
       }
 
-      showToast('Запись 9:16 видео начата!');
+      showToast('Запись видео начата!');
     } catch (err: unknown) {
       console.error('Recording initialization error:', err);
       setErrorMessage(`Ошибка записи: ${err instanceof Error ? err.message : String(err)}`);
@@ -1260,11 +1627,11 @@ export default function App() {
 
   // Pause / Resume Recording
   const togglePauseRecording = () => {
-    if (!mediaRecorderRef.current || !isRecording) return;
+    if ((!mediaRecorderRef.current && !liveMp4SessionRef.current) || !isRecording) return;
 
     if (!isRecordingPaused) {
       // PAUSE
-      if (mediaRecorderRef.current.state === 'recording') {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
         mediaRecorderRef.current.pause();
       }
       if (lastResumeTimeRef.current > 0) {
@@ -1275,6 +1642,7 @@ export default function App() {
         clearInterval(recordingTimerRef.current);
         recordingTimerRef.current = null;
       }
+      isRecordingPausedRef.current = true;
       setIsRecordingPaused(true);
       if (!isSourceImage && videoRef.current && !videoRef.current.paused) {
         videoRef.current.pause();
@@ -1283,13 +1651,14 @@ export default function App() {
       showToast('Запись приостановлена');
     } else {
       // RESUME
-      if (!isSourceImage && audioContextRef.current && audioContextRef.current.state === 'suspended') {
+      if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
         audioContextRef.current.resume().catch(() => {});
       }
-      if (mediaRecorderRef.current.state === 'paused') {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'paused') {
         mediaRecorderRef.current.resume();
       }
       lastResumeTimeRef.current = performance.now();
+      isRecordingPausedRef.current = false;
       setIsRecordingPaused(false);
 
       if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
@@ -1328,8 +1697,8 @@ export default function App() {
   };
 
   // Stop Recording and Download File
-  const stopRecordingAndDownload = () => {
-    if (!mediaRecorderRef.current || !isRecording) return;
+  const stopRecordingAndDownload = async () => {
+    if ((!mediaRecorderRef.current && !liveMp4SessionRef.current) || !isRecording) return;
 
     if (recordingTimerRef.current) {
       clearInterval(recordingTimerRef.current);
@@ -1340,10 +1709,8 @@ export default function App() {
       lastResumeTimeRef.current = 0;
     }
 
-    if (mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop();
-    }
-
+    isRecordingRef.current = false;
+    isRecordingPausedRef.current = false;
     setIsRecording(false);
     setIsRecordingPaused(false);
 
@@ -1351,16 +1718,65 @@ export default function App() {
       videoRef.current.pause();
     }
     setIsPlaying(false);
+
+    if (liveMp4SessionRef.current) {
+      const session = liveMp4SessionRef.current;
+      liveMp4SessionRef.current = null;
+      cleanupLiveAudioCapture();
+      stopAndCleanupMic();
+
+      try {
+        const finalBlob = await session.finish();
+        const durationMs = Math.max(1000, Math.round(totalRecordedMsRef.current));
+        const clipDuration = Math.round(durationMs / 1000);
+        const exportFilename = getExportFilename(videoNameRef.current || videoName, 'mp4');
+        const url = URL.createObjectURL(finalBlob);
+
+        const newClip: RecordedClip = {
+          id: Date.now().toString(),
+          url,
+          blob: finalBlob,
+          size: `${(finalBlob.size / (1024 * 1024)).toFixed(2)} MB`,
+          duration: clipDuration,
+          timestamp: new Date().toLocaleTimeString(),
+          filename: exportFilename,
+          aspect: cropAspect
+        };
+
+        setRecordedClips((prev) => [newClip, ...prev]);
+        downloadBlob(finalBlob, exportFilename);
+        showToast(`Сохранено: ${exportFilename}`);
+      } catch (err) {
+        console.error('Live MP4 finalize error:', err);
+        setErrorMessage(`Ошибка сохранения MP4: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return;
+    }
+
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    }
     stopAndCleanupMic();
   };
 
   // Cancel / Reset recording without saving (Keep original video loaded, rewind to start)
   const cancelRecording = () => {
-    if (!mediaRecorderRef.current || !isRecording) return;
+    if ((!mediaRecorderRef.current && !liveMp4SessionRef.current) || !isRecording) return;
 
     if (recordingTimerRef.current) {
       clearInterval(recordingTimerRef.current);
       recordingTimerRef.current = null;
+    }
+
+    isRecordingRef.current = false;
+    isRecordingPausedRef.current = false;
+
+    if (liveMp4SessionRef.current) {
+      try {
+        liveMp4SessionRef.current.cancel();
+      } catch {}
+      liveMp4SessionRef.current = null;
+      cleanupLiveAudioCapture();
     }
 
     if (mediaRecorderRef.current) {
@@ -1420,15 +1836,20 @@ export default function App() {
 
     // Reset format & FPS & Resolution & Bitrate
     setCropAspect('9:16');
-    setResolution('1080p');
-    setFps(60);
-    setVideoBitrate(24_000_000);
+    setResolution(EXPORT_QUALITY_CONFIGS[DEFAULT_EXPORT_QUALITY].resolution);
+    setExportQuality(DEFAULT_EXPORT_QUALITY);
+    setFps(EXPORT_QUALITY_CONFIGS[DEFAULT_EXPORT_QUALITY].fps);
+    setVideoBitrate(EXPORT_QUALITY_CONFIGS[DEFAULT_EXPORT_QUALITY].bitrate);
 
     // Reset options
     setWheelDirection('forward-plus');
     setShowGuides(false);
     setShowSafeZone(false);
     setIsMicEnabled(false);
+    setIsClickToGlide(false);
+    setGlideSpeed(DEFAULT_GLIDE_SPEED);
+    setIsGlideRollEnabled(true);
+    glidePhysicsRef.current = { vx: 0, vy: 0, rollDeg: 0, rollVel: 0, lastTimestampMs: 0 };
     stopAndCleanupMic();
 
     // Clear any recorded clips
@@ -1458,59 +1879,36 @@ export default function App() {
     return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
   };
 
-  // Source Viewfinder calculations
+  // Source Viewfinder calculations (kept 100% consistent with RAF loop)
   const getSourceViewfinderStyle = () => {
     const sw = videoDimensions.width || 1920;
     const sh = videoDimensions.height || 1080;
     const activeZoom = currentZoomRef.current;
-    const baseCropH = sh / activeZoom;
-    
-    let baseCropW = (baseCropH * 9) / 16;
-    if (cropAspect === '1:1') {
-      baseCropW = baseCropH;
-    } else if (cropAspect === '16:9') {
-      baseCropW = (baseCropH * 16) / 9;
-    }
+    const bounds = computeCropBounds(sw, sh, cropAspect, activeZoom);
+    const activeRollDeg = glidePhysicsRef.current.rollDeg || 0;
+    const rollRad = (activeRollDeg * Math.PI) / 180;
+    const dw = activeZoom < 1.0 ? canvasWidth * activeZoom : canvasWidth;
+    const dh = activeZoom < 1.0 ? canvasHeight * activeZoom : canvasHeight;
+    const rollScale = Math.abs(rollRad) > 1e-5 ? computeRollSafetyScale(dw, dh, rollRad) : 1.0;
 
-    let cropW = baseCropW;
-    let cropH = baseCropH;
-
-    if (cropW > sw) {
-      cropW = sw;
-      if (cropAspect === '9:16') {
-        cropH = (cropW * 16) / 9;
-      } else if (cropAspect === '1:1') {
-        cropH = cropW;
-      } else if (cropAspect === '16:9') {
-        cropH = (cropW * 9) / 16;
-      }
-    }
-    if (cropH > sh) {
-      cropH = sh;
-      if (cropAspect === '9:16') {
-        cropW = (cropH * 9) / 16;
-      } else if (cropAspect === '1:1') {
-        cropW = cropH;
-      } else if (cropAspect === '16:9') {
-        cropW = (cropH * 16) / 9;
-      }
-    }
-
+    const visCropW = bounds.cropW / rollScale;
+    const visCropH = bounds.cropH / rollScale;
     const currentCenterX = currentPosRef.current.x * sw;
     const currentCenterY = currentPosRef.current.y * sh;
-    const sx = Math.max(0, Math.min(sw - cropW, currentCenterX - cropW / 2));
-    const sy = Math.max(0, Math.min(sh - cropH, currentCenterY - cropH / 2));
+    const visSx = Math.max(0, Math.min(sw - visCropW, currentCenterX - visCropW / 2));
+    const visSy = Math.max(0, Math.min(sh - visCropH, currentCenterY - visCropH / 2));
 
-    const leftPercent = (sx / sw) * 100;
-    const topPercent = (sy / sh) * 100;
-    const widthPercent = (cropW / sw) * 100;
-    const heightPercent = (cropH / sh) * 100;
+    const leftPercent = (visSx / sw) * 100;
+    const topPercent = (visSy / sh) * 100;
+    const widthPercent = (visCropW / sw) * 100;
+    const heightPercent = (visCropH / sh) * 100;
 
     return {
       left: `${leftPercent}%`,
       top: `${topPercent}%`,
       width: `${widthPercent}%`,
-      height: `${heightPercent}%`
+      height: `${heightPercent}%`,
+      transform: Math.abs(activeRollDeg) > 0.01 ? `rotate(${activeRollDeg.toFixed(3)}deg)` : undefined,
     };
   };
 
@@ -1788,7 +2186,10 @@ export default function App() {
             {/* 100% Full Width Viewport Container (Edge-to-Edge on mobile, No Card Borders) */}
             <div
               ref={sourceContainerRef}
+              onPointerDown={handleSourcePointerDown}
               onPointerMove={(e) => handlePointerMove(e, 'source')}
+              onPointerUp={handleSourcePointerUp}
+              onPointerCancel={handleSourcePointerCancel}
               onContextMenu={handleSourceContextMenu}
               onTouchStart={handleTouchStart}
               onTouchMove={handleTouchMove}
@@ -1796,6 +2197,12 @@ export default function App() {
               style={{ touchAction: 'none', overscrollBehavior: 'none' }}
               className="relative aspect-video w-full bg-black cursor-crosshair group"
             >
+              {videoSrc && isClickToGlide && (
+                <div className="absolute top-1.5 right-1.5 z-20 pointer-events-none bg-indigo-950/85 border border-indigo-400/50 text-indigo-200 text-[9px] font-mono font-bold px-2 py-0.5 rounded-md backdrop-blur-sm flex items-center gap-1 shadow">
+                  <Crosshair className="w-2.5 h-2.5 text-indigo-400" />
+                  <span>GLIDE</span>
+                </div>
+              )}
               {videoSrc ? (
                 <>
                   {isSourceImage ? (
@@ -2095,7 +2502,7 @@ export default function App() {
                 </div>
                 <input
                   type="range"
-                  min={0.8}
+                  min={0.5}
                   max={3.0}
                   step={0.05}
                   value={displayZoom}
@@ -2103,7 +2510,7 @@ export default function App() {
                   className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500"
                 />
                 <div className="flex items-center justify-between gap-1 text-[10px]">
-                  {[1.0, 1.25, 1.5, 2.0, 2.5].map((zVal) => (
+                  {[0.6, 1.0, 1.25, 1.5, 2.0, 2.5].map((zVal) => (
                     <button
                       key={zVal}
                       onClick={() => handleZoomChange(zVal)}
@@ -2207,47 +2614,56 @@ export default function App() {
                     {t.resAndGuides}
                   </span>
                   <span className="text-[10px] font-mono text-indigo-400 font-bold bg-slate-950 px-1.5 py-0.5 rounded border border-slate-800">
-                    {resolution} • {fps} FPS • {videoBitrate / 1_000_000}M
+                    {resolution} • MP4 {EXPORT_QUALITY_CONFIGS[exportQuality].label} • {fps} FPS
                   </span>
                 </div>
 
-                {/* Quality & Bitrate Presets */}
+                {/* MP4 Quality Presets */}
                 <div className="flex flex-col gap-1 pt-0.5">
                   <div className="flex items-center justify-between text-[9px] font-bold text-slate-400 uppercase tracking-wider">
-                    <span>{t.qualityTitle}:</span>
+                    <span>{t.qualityTitle} (MP4):</span>
+                    <span className="font-mono text-indigo-400/90 normal-case">
+                      H.264 {(videoBitrate / 1_000_000).toFixed(videoBitrate % 1_000_000 === 0 ? 0 : 1)}M • AAC {EXPORT_QUALITY_CONFIGS[exportQuality].audioBitrateLabel}
+                    </span>
                   </div>
                   <div className="grid grid-cols-2 gap-1 text-[10px]">
-                    {[
-                      { id: 'eco', label: '8M • 30fps', sub: 'Эконом', bps: 8_000_000, f: 30 },
-                      { id: 'std', label: '16M • 60fps', sub: 'Стандарт', bps: 16_000_000, f: 60 },
-                      { id: 'ultra', label: '24M • 60fps', sub: 'Ultra HQ', bps: 24_000_000, f: 60 },
-                      { id: 'cinema', label: '32M • 120fps', sub: 'Extreme', bps: 32_000_000, f: 120 }
-                    ].map((preset) => (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        onClick={() => {
-                          setVideoBitrate(preset.bps);
-                          setFps(preset.f);
-                          showToast(`${preset.sub}: ${preset.bps / 1_000_000} Мбит/с, ${preset.f} FPS`);
-                        }}
-                        className={`py-1 px-1 rounded flex flex-col items-center justify-center border transition ${
-                          videoBitrate === preset.bps && fps === preset.f
-                            ? 'bg-indigo-600 text-white border-indigo-400 font-bold shadow-md ring-1 ring-indigo-400/50'
-                            : 'bg-slate-800/60 text-slate-300 border-slate-700/60 hover:bg-slate-800 hover:text-white'
-                        }`}
-                      >
-                        <span className="text-[10px] font-mono font-bold leading-tight">{preset.label}</span>
-                        <span className="text-[8px] opacity-80 leading-tight">{preset.sub}</span>
-                      </button>
-                    ))}
+                    {EXPORT_QUALITY_LEVELS.map((level) => {
+                      const preset = EXPORT_QUALITY_CONFIGS[level];
+                      const isActive = exportQuality === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => {
+                            setExportQuality(preset.id);
+                            setResolution(preset.resolution);
+                            setFps(preset.fps);
+                            setVideoBitrate(preset.bitrate);
+                            showToast(`MP4 ${preset.label}: ${preset.shortLabel}`);
+                          }}
+                          className={`py-1 px-1 rounded flex flex-col items-center justify-center border transition ${
+                            isActive
+                              ? 'bg-indigo-600 text-white border-indigo-400 font-bold shadow-md ring-1 ring-indigo-400/50'
+                              : 'bg-slate-800/60 text-slate-300 border-slate-700/60 hover:bg-slate-800 hover:text-white'
+                          }`}
+                        >
+                          <span className="text-[10px] font-bold leading-tight">{preset.label}</span>
+                          <span className="text-[8px] font-mono opacity-80 leading-tight">{preset.shortLabel}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
                 {/* Resolution & Overlays toggles */}
                 <div className="grid grid-cols-2 gap-1 text-[10px] pt-1 border-t border-slate-800/60">
                   <button
-                    onClick={() => setResolution(resolution === '1080p' ? '720p' : '1080p')}
+                    onClick={() => {
+                      const nextRes: TargetResolution =
+                        resolution === '720p' ? '900p' : resolution === '900p' ? '1080p' : '720p';
+                      setResolution(nextRes);
+                      showToast(`Разрешение: ${nextRes}`);
+                    }}
                     className="py-1 px-1.5 rounded bg-slate-800/80 hover:bg-slate-700 text-slate-200 border border-slate-700 font-mono text-center"
                   >
                     {t.resLabel}: <span className="text-indigo-400 font-bold">{resolution}</span>
@@ -2287,6 +2703,39 @@ export default function App() {
                   </button>
                 </div>
 
+                {/* Background options for Zoom Out (< 1.0) */}
+                <div className="flex flex-col gap-1 pt-1.5 border-t border-slate-800/60 mt-0.5">
+                  <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider">{"Фон при отдалении (< 1x):"}</span>
+                  <div className="grid grid-cols-2 gap-1 text-[10px]">
+                    <button
+                      onClick={() => {
+                        setUseBlurBackground(true);
+                        showToast('Задний план: Размытие видео');
+                      }}
+                      className={`py-1 rounded font-medium text-center border transition ${
+                        useBlurBackground
+                          ? 'bg-indigo-600 text-white border-indigo-400 font-bold'
+                          : 'bg-slate-800/60 text-slate-400 border-slate-800/80 hover:text-white'
+                      }`}
+                    >
+                      🎬 Размытие / Blur
+                    </button>
+                    <button
+                      onClick={() => {
+                        setUseBlurBackground(false);
+                        showToast('Задний план: Черный цвет');
+                      }}
+                      className={`py-1 rounded font-medium text-center border transition ${
+                        !useBlurBackground
+                          ? 'bg-indigo-600 text-white border-indigo-400 font-bold'
+                          : 'bg-slate-800/60 text-slate-400 border-slate-800/80 hover:text-white'
+                      }`}
+                    >
+                      ⬛ Черный / Black
+                    </button>
+                  </div>
+                </div>
+
                 {/* Aspect Ratio Presets row */}
                 <div className="flex flex-col gap-1 pt-1.5 border-t border-slate-800/60 mt-0.5">
                   <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider">Формат / Format:</span>
@@ -2317,6 +2766,104 @@ export default function App() {
                 {/* Brand signature under settings */}
                 <div className="text-center text-[10px] text-indigo-400/80 font-mono font-semibold mt-2.5 pt-2 border-t border-slate-800/60">
                   VidVert by RitmXoid
+                </div>
+              </div>
+
+              {/* Isolated Panel 4: Click-to-Glide Mode */}
+              <div className="md:col-span-3 flex flex-col gap-2 p-2.5 rounded-xl bg-slate-900 border border-slate-800/80">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-300">
+                    <Crosshair className="w-3.5 h-3.5 text-indigo-400" />
+                    <span>Автонаведение по клику / тапу (Click-to-Glide)</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsClickToGlide((prev) => {
+                        const next = !prev;
+                        if (next) {
+                          const clamped = getClampedGlidePos(targetPosRef.current.x, targetPosRef.current.y);
+                          targetPosRef.current = clamped;
+                          setUiTargetPos(clamped);
+                        }
+                        showToast(next ? 'Click-to-Glide ВКЛ: кликните по кадру для полёта' : 'Click-to-Glide ВЫКЛ');
+                        return next;
+                      });
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition cursor-pointer ${
+                      isClickToGlide
+                        ? 'bg-indigo-600 text-white border-indigo-400 shadow-md ring-1 ring-indigo-400/40'
+                        : 'bg-slate-800/80 text-slate-400 border-slate-700 hover:text-white'
+                    }`}
+                  >
+                    {isClickToGlide ? 'ВКЛ (Активно)' : 'ВЫКЛ'}
+                  </button>
+                </div>
+
+                <div className={`grid grid-cols-1 sm:grid-cols-2 gap-2.5 transition-opacity ${isClickToGlide ? 'opacity-100' : 'opacity-65'}`}>
+                  {/* Glide Speed Slider + Presets */}
+                  <div className="flex flex-col gap-1.5 p-2 rounded-lg bg-slate-950/60 border border-slate-800/80">
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-slate-300">
+                      <span>Скорость пролёта</span>
+                      <span className="font-mono text-indigo-400 text-[10px]">
+                        {glideSpeed <= 0.38 ? 'Медленно' : glideSpeed >= 0.75 ? 'Быстро' : 'Плавно'} ({Math.round(glideSpeed * 100)}%)
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.15}
+                      max={1.0}
+                      step={0.05}
+                      value={glideSpeed}
+                      onChange={(e) => setGlideSpeed(parseFloat(e.target.value))}
+                      className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500"
+                    />
+                    <div className="grid grid-cols-3 gap-1 text-[10px]">
+                      {GLIDE_SPEED_PRESETS.map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => setGlideSpeed(preset.value)}
+                          className={`py-1 rounded font-medium transition ${
+                            Math.abs(glideSpeed - preset.value) < 0.08
+                              ? 'bg-indigo-600 text-white font-bold'
+                              : 'bg-slate-800/80 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {preset.labelRu}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Roll Tilt Option */}
+                  <div className="flex flex-col justify-between gap-1.5 p-2 rounded-lg bg-slate-950/60 border border-slate-800/80">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-300">
+                        Лёгкий наклон при движении (Roll)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsGlideRollEnabled((prev) => {
+                            const next = !prev;
+                            showToast(next ? `Наклон Roll (±${MAX_GLIDE_ROLL_DEG}°) ВКЛ` : 'Наклон Roll ВЫКЛ');
+                            return next;
+                          });
+                        }}
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold border transition cursor-pointer ${
+                          isGlideRollEnabled
+                            ? 'bg-emerald-600/80 text-white border-emerald-400/70'
+                            : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-white'
+                        }`}
+                      >
+                        {isGlideRollEnabled ? `ВКЛ (±${MAX_GLIDE_ROLL_DEG}°)` : 'ВЫКЛ'}
+                      </button>
+                    </div>
+                    <p className="text-[10px] text-slate-400 leading-snug">
+                      Одиночный клик/тап задаёт цель внутри границ холста, удержание и свайп сохраняют ручной drag. При наклоне масштаб автоматически страхует углы.
+                    </p>
+                  </div>
                 </div>
               </div>
 
