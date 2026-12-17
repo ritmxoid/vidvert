@@ -2856,8 +2856,15 @@ export default function App() {
                 </div>
 
                 {/* Brand signature under settings */}
-                <div className="text-center text-[10px] text-indigo-400/80 font-mono font-semibold mt-2.5 pt-2 border-t border-slate-800/60">
-                  VidVert by RitmXoid
+                <div className="text-center text-[10px] font-mono font-semibold mt-2.5 pt-2 border-t border-slate-800/60">
+                  <a
+                    href="https://ritmxoid.com"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-indigo-400/80 hover:text-indigo-300 underline decoration-indigo-400/35 hover:decoration-indigo-300 underline-offset-2 transition cursor-pointer"
+                  >
+                    VidVert by RitmXoid
+                  </a>
                 </div>
               </div>
 
@@ -2928,8 +2935,15 @@ export default function App() {
           <p className="text-[11px] text-slate-400 leading-relaxed">
             {t.instructionsText}
           </p>
-          <div className="text-right text-[10px] text-indigo-400/80 font-mono font-semibold mt-1">
-            VidVert by RitmXoid
+          <div className="text-right text-[10px] font-mono font-semibold mt-1">
+            <a
+              href="https://ritmxoid.com"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-indigo-400/80 hover:text-indigo-300 underline decoration-indigo-400/35 hover:decoration-indigo-300 underline-offset-2 transition cursor-pointer"
+            >
+              VidVert by RitmXoid
+            </a>
           </div>
         </div>
 
@@ -2938,7 +2952,23 @@ export default function App() {
       {/* Footer */}
       <footer className="border-t border-slate-800/80 bg-slate-950 py-2.5 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
         <VidVertIcon size={16} />
-        <span>VidVert 1.0 — Dynamic Reframe • 100% Offline & Local</span>
+        <span>
+          VidVert 1.0 — Dynamic Reframe •{' '}
+          <a
+            href="./VidVert_Offline.html"
+            download="VidVert_Offline.html"
+            onClick={(e) => {
+              if (window.location.protocol === 'file:') {
+                e.preventDefault();
+                showToast('Вы уже работаете в автономной HTML-версии');
+              }
+            }}
+            title="Скачать автономный единый HTML-файл VidVert (работает оффлайн без интернета)"
+            className="text-slate-400 hover:text-indigo-300 underline decoration-slate-600 hover:decoration-indigo-400 underline-offset-2 transition cursor-pointer"
+          >
+            100% Offline & Local
+          </a>
+        </span>
       </footer>
 
       <OfflineBanner />
