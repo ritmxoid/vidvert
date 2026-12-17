@@ -12,12 +12,14 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       {
-        name: 'strip-external-analytics-for-offline',
+        name: 'clean-html-for-offline-singlefile',
         transformIndexHtml(html) {
-          return html.replace(
-            /\s*<!-- Google tag \(gtag\.js\) -->[\s\S]*?<\/script>\s*<script>[\s\S]*?<\/script>/m,
-            ''
-          );
+          return html
+            .replace(
+              /\s*<!-- Google tag \(gtag\.js\) -->[\s\S]*?<\/script>\s*<script>[\s\S]*?<\/script>/m,
+              ''
+            )
+            .replace(/\s*<link rel="(?:icon|shortcut icon|apple-touch-icon)"[^>]*>/gi, '');
         },
       },
       viteSingleFile(),

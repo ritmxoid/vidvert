@@ -90,7 +90,7 @@ define(['./workbox-7e5eb42b'], (function (workbox) { 'use strict';
     "revision": "d830be962c57d6b5b7f0fdbc3d9b8ac0"
   }, {
     "url": "index.html",
-    "revision": "10d4890dc2a89b61fae588e276b69982"
+    "revision": "8c3c00be3a56c143c6faac121bdee473"
   }, {
     "url": "icon.svg",
     "revision": "b71ff0c865aa4f4c8fd9d11de39556c3"
@@ -113,7 +113,7 @@ define(['./workbox-7e5eb42b'], (function (workbox) { 'use strict';
     "url": "assets/index-DYI7d7ls.css",
     "revision": null
   }, {
-    "url": "assets/index-Ci-nejRf.js",
+    "url": "assets/index-CrpFyxs7.js",
     "revision": null
   }, {
     "url": "assets/aistudio/image_9c6da3cc.png",
@@ -141,6 +141,8 @@ define(['./workbox-7e5eb42b'], (function (workbox) { 'use strict';
     "revision": "87c270d27a0977e7a0e222be2ea7973b"
   }], {});
   workbox.cleanupOutdatedCaches();
-  workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("index.html")));
+  workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("index.html"), {
+    denylist: [/vidvert-offline/i, /VidVert_Offline/i]
+  }));
 
 }));

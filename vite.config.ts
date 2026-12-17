@@ -46,7 +46,8 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          globIgnores: ['VidVert_Offline.html'],
+          globIgnores: ['vidvert-offline.txt', 'VidVert_Offline.html'],
+          navigateFallbackDenylist: [/vidvert-offline/i, /VidVert_Offline/i],
         },
         devOptions: {
           enabled: true,

@@ -2955,12 +2955,33 @@ export default function App() {
         <span>
           VidVert 1.0 — Dynamic Reframe •{' '}
           <a
-            href="./VidVert_Offline.html"
+            href="./vidvert-offline.txt"
             download="VidVert_Offline.html"
-            onClick={(e) => {
+            onClick={async (e) => {
+              e.preventDefault();
               if (window.location.protocol === 'file:') {
-                e.preventDefault();
                 showToast('Вы уже работаете в автономной HTML-версии');
+                return;
+              }
+              try {
+                const res = await fetch(`./vidvert-offline.txt?t=${Date.now()}`, { cache: 'no-store' });
+                if (!res.ok) {
+                  throw new Error(`HTTP ${res.status}`);
+                }
+                const htmlText = await res.text();
+                if (
+                  !htmlText ||
+                  htmlText.length < 50_000 ||
+                  !/^<!doctype html/i.test(htmlText.trimStart())
+                ) {
+                  throw new Error('Invalid offline bundle content');
+                }
+                const blob = new Blob([htmlText], { type: 'text/html;charset=utf-8' });
+                downloadBlob(blob, 'VidVert_Offline.html');
+                showToast(`Скачан VidVert_Offline.html (${Math.round(blob.size / 1024)} КБ)`);
+              } catch (err) {
+                console.error('Offline HTML download error:', err);
+                showToast('Не удалось скачать оффлайн HTML — обновите страницу');
               }
             }}
             title="Скачать автономный единый HTML-файл VidVert (работает оффлайн без интернета)"

@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
-    "build": "vite build --config vite.singlefile.config.ts && cp dist-offline/index.html public/VidVert_Offline.html && vite build",
+    "build": "vite build --config vite.singlefile.config.ts && cp dist-offline/index.html public/vidvert-offline.txt && vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-offline server.js",
     "lint": "tsc --noEmit"
