@@ -2604,6 +2604,98 @@ export default function App() {
                     </button>
                   ))}
                 </div>
+
+                {/* Compact Click-to-Glide Mode inside LERP Panel */}
+                <div className="mt-1.5 pt-2 border-t border-slate-800/60 flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-300">
+                      <Crosshair className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      <span className="truncate">Автонаведение (Glide)</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsClickToGlide((prev) => {
+                          const next = !prev;
+                          if (next) {
+                            const clamped = getClampedGlidePos(targetPosRef.current.x, targetPosRef.current.y);
+                            targetPosRef.current = clamped;
+                            setUiTargetPos(clamped);
+                          }
+                          showToast(next ? 'Click-to-Glide ВКЛ: кликните по кадру для полёта' : 'Click-to-Glide ВЫКЛ');
+                          return next;
+                        });
+                      }}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition cursor-pointer shrink-0 ${
+                        isClickToGlide
+                          ? 'bg-indigo-600 text-white border-indigo-400 shadow-md ring-1 ring-indigo-400/40'
+                          : 'bg-slate-800/80 text-slate-400 border-slate-700 hover:text-white'
+                      }`}
+                    >
+                      {isClickToGlide ? 'ВКЛ (Активно)' : 'ВЫКЛ'}
+                    </button>
+                  </div>
+
+                  <div className={`flex flex-col gap-1.5 transition-opacity ${isClickToGlide ? 'opacity-100' : 'opacity-65'}`}>
+                    <div className="flex items-center justify-between text-[10px] text-slate-400">
+                      <span>Скорость пролёта:</span>
+                      <span className="font-mono text-indigo-400 font-medium">
+                        {glideSpeed <= 0.38 ? 'Медленно' : glideSpeed >= 0.75 ? 'Быстро' : 'Плавно'} ({Math.round(glideSpeed * 100)}%)
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.15}
+                      max={1.0}
+                      step={0.05}
+                      value={glideSpeed}
+                      onChange={(e) => setGlideSpeed(parseFloat(e.target.value))}
+                      className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500"
+                    />
+                    <div className="grid grid-cols-3 gap-1 text-[10px]">
+                      {GLIDE_SPEED_PRESETS.map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => setGlideSpeed(preset.value)}
+                          className={`py-1 rounded font-medium transition ${
+                            Math.abs(glideSpeed - preset.value) < 0.08
+                              ? 'bg-indigo-600 text-white font-bold'
+                              : 'bg-slate-800/80 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {preset.labelRu}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="pt-1 mt-0.5 border-t border-slate-800/60 flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-medium text-slate-300">
+                        Наклон при движении (Roll)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsGlideRollEnabled((prev) => {
+                            const next = !prev;
+                            showToast(next ? `Наклон Roll (±${MAX_GLIDE_ROLL_DEG}°) ВКЛ` : 'Наклон Roll ВЫКЛ');
+                            return next;
+                          });
+                        }}
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold border transition cursor-pointer shrink-0 ${
+                          isGlideRollEnabled
+                            ? 'bg-emerald-600/80 text-white border-emerald-400/70'
+                            : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-white'
+                        }`}
+                      >
+                        {isGlideRollEnabled ? `ВКЛ (±${MAX_GLIDE_ROLL_DEG}°)` : 'ВЫКЛ'}
+                      </button>
+                    </div>
+                    <p className="text-[9.5px] text-slate-400 leading-snug">
+                      Клик/тап задаёт цель в границах кадра, удержание и свайп сохраняют ручной drag.
+                    </p>
+                  </div>
+                </div>
               </div>
 
               {/* Panel 3: Resolution, Quality & Overlays */}
@@ -2766,104 +2858,6 @@ export default function App() {
                 {/* Brand signature under settings */}
                 <div className="text-center text-[10px] text-indigo-400/80 font-mono font-semibold mt-2.5 pt-2 border-t border-slate-800/60">
                   VidVert by RitmXoid
-                </div>
-              </div>
-
-              {/* Isolated Panel 4: Click-to-Glide Mode */}
-              <div className="md:col-span-3 flex flex-col gap-2 p-2.5 rounded-xl bg-slate-900 border border-slate-800/80">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-300">
-                    <Crosshair className="w-3.5 h-3.5 text-indigo-400" />
-                    <span>Автонаведение по клику / тапу (Click-to-Glide)</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsClickToGlide((prev) => {
-                        const next = !prev;
-                        if (next) {
-                          const clamped = getClampedGlidePos(targetPosRef.current.x, targetPosRef.current.y);
-                          targetPosRef.current = clamped;
-                          setUiTargetPos(clamped);
-                        }
-                        showToast(next ? 'Click-to-Glide ВКЛ: кликните по кадру для полёта' : 'Click-to-Glide ВЫКЛ');
-                        return next;
-                      });
-                    }}
-                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition cursor-pointer ${
-                      isClickToGlide
-                        ? 'bg-indigo-600 text-white border-indigo-400 shadow-md ring-1 ring-indigo-400/40'
-                        : 'bg-slate-800/80 text-slate-400 border-slate-700 hover:text-white'
-                    }`}
-                  >
-                    {isClickToGlide ? 'ВКЛ (Активно)' : 'ВЫКЛ'}
-                  </button>
-                </div>
-
-                <div className={`grid grid-cols-1 sm:grid-cols-2 gap-2.5 transition-opacity ${isClickToGlide ? 'opacity-100' : 'opacity-65'}`}>
-                  {/* Glide Speed Slider + Presets */}
-                  <div className="flex flex-col gap-1.5 p-2 rounded-lg bg-slate-950/60 border border-slate-800/80">
-                    <div className="flex items-center justify-between text-[11px] font-semibold text-slate-300">
-                      <span>Скорость пролёта</span>
-                      <span className="font-mono text-indigo-400 text-[10px]">
-                        {glideSpeed <= 0.38 ? 'Медленно' : glideSpeed >= 0.75 ? 'Быстро' : 'Плавно'} ({Math.round(glideSpeed * 100)}%)
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0.15}
-                      max={1.0}
-                      step={0.05}
-                      value={glideSpeed}
-                      onChange={(e) => setGlideSpeed(parseFloat(e.target.value))}
-                      className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500"
-                    />
-                    <div className="grid grid-cols-3 gap-1 text-[10px]">
-                      {GLIDE_SPEED_PRESETS.map((preset) => (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          onClick={() => setGlideSpeed(preset.value)}
-                          className={`py-1 rounded font-medium transition ${
-                            Math.abs(glideSpeed - preset.value) < 0.08
-                              ? 'bg-indigo-600 text-white font-bold'
-                              : 'bg-slate-800/80 text-slate-400 hover:text-white'
-                          }`}
-                        >
-                          {preset.labelRu}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Roll Tilt Option */}
-                  <div className="flex flex-col justify-between gap-1.5 p-2 rounded-lg bg-slate-950/60 border border-slate-800/80">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold text-slate-300">
-                        Лёгкий наклон при движении (Roll)
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsGlideRollEnabled((prev) => {
-                            const next = !prev;
-                            showToast(next ? `Наклон Roll (±${MAX_GLIDE_ROLL_DEG}°) ВКЛ` : 'Наклон Roll ВЫКЛ');
-                            return next;
-                          });
-                        }}
-                        className={`px-2 py-0.5 rounded text-[10px] font-bold border transition cursor-pointer ${
-                          isGlideRollEnabled
-                            ? 'bg-emerald-600/80 text-white border-emerald-400/70'
-                            : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-white'
-                        }`}
-                      >
-                        {isGlideRollEnabled ? `ВКЛ (±${MAX_GLIDE_ROLL_DEG}°)` : 'ВЫКЛ'}
-                      </button>
-                    </div>
-                    <p className="text-[10px] text-slate-400 leading-snug">
-                      Одиночный клик/тап задаёт цель внутри границ холста, удержание и свайп сохраняют ручной drag. При наклоне масштаб автоматически страхует углы.
-                    </p>
-                  </div>
                 </div>
               </div>
 
