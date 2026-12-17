@@ -141,8 +141,6 @@ define(['./workbox-7e5eb42b'], (function (workbox) { 'use strict';
     "revision": "87c270d27a0977e7a0e222be2ea7973b"
   }], {});
   workbox.cleanupOutdatedCaches();
-  workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("index.html"), {
-    denylist: [/vidvert-offline/i, /VidVert_Offline/i]
-  }));
+  workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("index.html")));
 
 }));
